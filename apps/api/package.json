@@ -5,7 +5,7 @@
   "type": "module",
   "description": "Ironside API: ingest, query, scores, and compat routes.",
   "scripts": {
-    "predev": "pnpm --filter @ironside/shared --filter @ironside/db --filter @ironside/clickhouse --filter @ironside/queue --filter @ironside/storage build",
+    "predev": "pnpm --filter \"@ironside/api^...\" build",
     "dev": "tsx watch src/index.ts",
     "seed": "tsx src/scripts/seed.ts",
     "owner:setup": "tsx src/scripts/owner-setup.ts",
