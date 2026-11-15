@@ -182,13 +182,6 @@ export async function listExportConfigs(pool: Pool, projectId: string): Promise<
   return result.rows.map(fromRow);
 }
 
-export async function listEnabledExportConfigs(pool: Pool): Promise<ExportConfig[]> {
-  const result = await pool.query<ExportConfigRow>(
-    `select *, ${EXPORT_CURSOR_COLUMNS} from export_configs where enabled = true order by id asc`
-  );
-  return result.rows.map(fromRow);
-}
-
 export interface UpdateExportConfigInput {
   enabled?: boolean;
   pollIntervalSeconds?: number;

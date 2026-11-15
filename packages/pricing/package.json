@@ -16,8 +16,5 @@
     "build": "tsc -p tsconfig.json && rm -rf dist/data && cp -r data dist/data",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "sync-prices": "node scripts/sync-model-prices.mjs"
-  },
-  "dependencies": {
-    "@ironside/shared": "workspace:*"
   }
 }
