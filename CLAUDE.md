@@ -64,8 +64,9 @@ services, say which tests you did not run.
   a missing one. Machine credentials carry their project and cannot choose
   one. Queries filter by the resource id and the authorized project id. See
   [`spec/project-session-routing-v1.md`](./spec/project-session-routing-v1.md).
-  Only owner auth (`/api/auth`), `/health`, `/metrics`, `/api/v1/viewer-config`, and the
-  organization's project list (`/api/v1/projects`) sit outside a project.
+  Only owner auth (`/api/auth`), `/health`, `/metrics`,
+  `/api/v1/viewer-config`, and the organization's project list
+  (`/api/v1/projects`) sit outside a project.
 - **Outbound calls to user-given URLs go through
   [`apps/worker/src/lib/ssrf-guard.ts`](./apps/worker/src/lib/ssrf-guard.ts).**
   Webhooks and OTLP forwards use it, and so must any new destination a
