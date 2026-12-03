@@ -26,7 +26,8 @@ source for a future public Coolify catalog template.
 1. Create a Docker Compose Empty Service in the target project/environment.
 2. Paste `deploy/coolify.yaml` and save it.
 3. Set `IRONSIDE_VERSION` to an exact published release such as `0.4.1`.
-   Never use `latest`, `main`, or another floating value.
+   Never use `latest`, `main`, or another floating value. Set the
+   [resource limits](#resource-limits) too if the defaults are too small.
 4. Confirm Coolify generated the web URL and the Postgres, ClickHouse, Redis,
    MinIO, metrics, and encryption secrets. These values are instance identity;
    do not regenerate them during an update.
@@ -51,6 +52,52 @@ Official Coolify catalog publication is a later distribution step. Coolify's
 current contribution policy requires at least 1,000 GitHub stars for the
 upstream repository. That does not prevent operating and testing the same file
 as a user-defined Service.
+
+## Resource limits
+
+Each container has a memory limit and a CPU limit, so one busy instance cannot
+take the memory or CPU that other instances on the same server need. Set them
+as the Service's environment variables. The defaults suit a small instance and
+add up to about 4.9 GiB and 4 CPUs, so one instance fits an 8 GiB server.
+They are a starting point: measure each instance and tune them.
+
+| Container | Memory variable | Default | CPU variable | Default |
+|---|---|---|---|---|
+| `web` | `IRONSIDE_WEB_MEMORY_LIMIT` | `128m` | `IRONSIDE_WEB_CPU_LIMIT` | `0.25` |
+| `api` | `IRONSIDE_API_MEMORY_LIMIT` | `512m` | `IRONSIDE_API_CPU_LIMIT` | `0.5` |
+| `worker` | `IRONSIDE_WORKER_MEMORY_LIMIT` | `1g` | `IRONSIDE_WORKER_CPU_LIMIT` | `1` |
+| `postgres` | `IRONSIDE_POSTGRES_MEMORY_LIMIT` | `512m` | `IRONSIDE_POSTGRES_CPU_LIMIT` | `0.5` |
+| `clickhouse` | `IRONSIDE_CLICKHOUSE_MEMORY_LIMIT` | `2g` | `IRONSIDE_CLICKHOUSE_CPU_LIMIT` | `1` |
+| `redis` | `IRONSIDE_REDIS_MEMORY_LIMIT` | `256m` | `IRONSIDE_REDIS_CPU_LIMIT` | `0.25` |
+| `minio` | `IRONSIDE_MINIO_MEMORY_LIMIT` | `512m` | `IRONSIDE_MINIO_CPU_LIMIT` | `0.5` |
+
+Memory takes a Compose byte value such as `768m` or `4g`; CPU takes a number
+of CPUs such as `0.5` or `2`. A container that reaches its memory limit is
+killed and restarted, so raise a limit before a container gets close to it.
+Watch each container's memory with `docker stats` on the server.
+
+Two containers cap themselves below their limit and refuse work instead of
+being killed:
+
+- ClickHouse uses at most 80% of its memory limit. A query that would go over
+  fails with `MEMORY_LIMIT_EXCEEDED`. The worker's lifecycle and retention
+  jobs allow themselves 512 MiB each, so keep
+  `IRONSIDE_CLICKHOUSE_MEMORY_LIMIT` at `2g` or more.
+- Redis uses at most 80% of its memory limit. When full it refuses new queue
+  jobs rather than dropping queued ones.
+
+When an instance grows, raise these first:
+
+1. `IRONSIDE_CLICKHOUSE_MEMORY_LIMIT`, when ClickHouse reports
+   `MEMORY_LIMIT_EXCEEDED` or reads slow down as traces grow. Raise
+   `IRONSIDE_CLICKHOUSE_CPU_LIMIT` with it for heavy reads.
+2. `IRONSIDE_WORKER_MEMORY_LIMIT` and `IRONSIDE_WORKER_CPU_LIMIT`, when ingest
+   falls behind or large exports run.
+3. `IRONSIDE_API_CPU_LIMIT`, when ingest requests slow down under load.
+4. `IRONSIDE_REDIS_MEMORY_LIMIT`, when the queue backs up and Redis refuses
+   writes with an `OOM` error.
+
+Changing a limit needs a redeploy of the Service, not a new Compose file.
 
 ## Release contract
 
@@ -80,6 +127,14 @@ tag edit.
 Take Postgres, ClickHouse, and MinIO backups first. Then change the single
 `IRONSIDE_VERSION` so API, worker, and web move together; pending migrations
 apply when they start. Verify health and the primary ingest/read paths.
+
+The release after 0.4.1 adds the [resource limits](#resource-limits). Only
+that release's `deploy/coolify.yaml` sets them, so a Service saved from an
+older file keeps running without limits. To add them, use the release tag's
+`deploy/coolify.yaml` as the Service's Compose file and keep the environment
+variables. Set any limit the instance needs above its default first: check
+each container's memory with `docker stats` and give it room above what it
+uses now. Its release note must list this step.
 
 Updating from 0.4.0 to 0.4.1 changes only `IRONSIDE_VERSION`: 0.4.1 has no new
 migrations and the same `deploy/coolify.yaml`.
