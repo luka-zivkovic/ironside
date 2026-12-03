@@ -540,12 +540,15 @@ describe("startScheduler", () => {
       orgId,
       "scheduler-test-private-destinations-project"
     ]);
+    // ClickHouse's HTTP port on loopback. Not port 9, as the other import
+    // tests use: fetch refuses it as a "bad port" before connecting, so the
+    // run would fail with "fetch failed" without reaching the guard.
     await upsertImportSource(pool, {
       id: `import_src_${ulid()}`,
       projectId: guardedProjectId,
       provider: "langfuse",
       encryptedCredentials: encryptSecret(
-        JSON.stringify({ provider: "langfuse", publicKey: "pk", secretKey: "sk", baseUrl: "http://127.0.0.1:9" })
+        JSON.stringify({ provider: "langfuse", publicKey: "pk", secretKey: "sk", baseUrl: "http://127.0.0.1:8123" })
       )
     });
     // The local MinIO, which the export would otherwise reach.
