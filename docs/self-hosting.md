@@ -247,7 +247,12 @@ ones with 400. Existing import sources and exports are not changed: one that
 points at a private address keeps failing until you delete it and create it
 again with a public URL. Import requests made with the setting `false` follow
 redirects only to public addresses and ignore `HTTP_PROXY`, `HTTPS_PROXY` and
-`NODE_USE_ENV_PROXY`.
+`NODE_USE_ENV_PROXY`. The release's Compose files pass the setting to `api` and
+`worker`; an older Compose file does not, so setting it in `.env` changes
+nothing until you use the new file. A Coolify Service keeps the Compose file
+it was saved with: to turn the setting off there, also replace the Service's
+Compose with `deploy/coolify.yaml` from the release tag
+([Coolify](coolify.md#update-an-instance)).
 
 **0.4.0 to 0.4.1** needs only the version change: there are no new migrations
 and the Compose files are unchanged. OTLP traces stored before the update keep

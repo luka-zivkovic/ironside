@@ -40,3 +40,18 @@ describe("DEFAULT_RATE_LIMIT_PER_MINUTE", () => {
     }
   });
 });
+
+describe("ALLOW_PRIVATE_IMPORT_EXPORT_DESTINATIONS", () => {
+  it("allows private destinations when unset, refuses them when false, and stops startup on any other value", () => {
+    expect(loadConfig({}).allowPrivateImportExportDestinations).toBe(true);
+    expect(loadConfig({ ALLOW_PRIVATE_IMPORT_EXPORT_DESTINATIONS: "true" }).allowPrivateImportExportDestinations).toBe(
+      true
+    );
+    expect(loadConfig({ ALLOW_PRIVATE_IMPORT_EXPORT_DESTINATIONS: "false" }).allowPrivateImportExportDestinations).toBe(
+      false
+    );
+    expect(() => loadConfig({ ALLOW_PRIVATE_IMPORT_EXPORT_DESTINATIONS: "0" })).toThrow(
+      /ALLOW_PRIVATE_IMPORT_EXPORT_DESTINATIONS must be true or false/
+    );
+  });
+});

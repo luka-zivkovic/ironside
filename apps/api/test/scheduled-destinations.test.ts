@@ -170,6 +170,27 @@ describe("exports CRUD (/api/v1/exports)", () => {
   });
 });
 
+describe("exports with ALLOW_PRIVATE_IMPORT_EXPORT_DESTINATIONS unset", () => {
+  it("accepts an endpoint at a private address, as an export to the bundled MinIO needs", async () => {
+    for (const destinationEndpoint of ["http://localhost:9010", "http://10.0.0.5:9000", "http://[::1]:9000"]) {
+      const create = await req("POST", "/api/v1/exports", apiKey, {
+        name: "private-endpoint",
+        destinationBucket: "my-bucket",
+        destinationEndpoint,
+        destinationAccessKeyId: "AKIA...",
+        destinationSecretAccessKey: "super-secret-value"
+      });
+      expect(create.status, destinationEndpoint).toBe(201);
+      const created = (await create.json()) as { id: string; destinationEndpoint: string };
+      expect(created.destinationEndpoint).toBe(destinationEndpoint);
+      expect((await req("DELETE", `/api/v1/exports/${created.id}`, apiKey)).status).toBe(204);
+    }
+  });
+});
+
+const REFUSED =
+  "destination URL resolves to a non-public address; this instance does not allow private or reserved addresses";
+
 describe("exports with ALLOW_PRIVATE_IMPORT_EXPORT_DESTINATIONS=false", () => {
   const guarded = createApp({
     pgPool: pool,
@@ -201,10 +222,8 @@ describe("exports with ALLOW_PRIVATE_IMPORT_EXPORT_DESTINATIONS=false", () => {
       expect(res.status, endpoint).toBe(400);
       const body = (await res.json()) as { error: string; issues: { path: string[]; message: string }[] };
       expect(body.error).toBe("invalid request");
-      expect(body.issues[0]).toMatchObject({
-        path: ["destinationEndpoint"],
-        message: expect.stringMatching(/non-public address/)
-      });
+      // The message never shows the address a hostname resolved to.
+      expect(body.issues).toEqual([{ code: "custom", path: ["destinationEndpoint"], message: REFUSED }]);
     }
     expect(await listExportConfigs(pool, otherProjectId)).toEqual(before);
   });

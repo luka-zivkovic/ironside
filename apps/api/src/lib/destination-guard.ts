@@ -13,7 +13,8 @@ export interface DestinationIssue {
  * that does not resolve included, is accepted. The check is advisory, so the
  * user hears about a refused address when saving: a hostname can resolve
  * differently later, and the worker checks the address of every connection
- * it makes.
+ * it makes. The message leaves out the address a hostname resolved to, so
+ * saving cannot be used to look up the instance's internal names.
  */
 export async function nonPublicDestinationIssue(field: string, url: string): Promise<DestinationIssue | null> {
   try {
@@ -24,7 +25,7 @@ export async function nonPublicDestinationIssue(field: string, url: string): Pro
     return {
       code: "custom",
       path: [field],
-      message: `${error.message}; this instance does not allow private or reserved addresses`
+      message: "destination URL resolves to a non-public address; this instance does not allow private or reserved addresses"
     };
   }
 }

@@ -14,7 +14,7 @@ Run the whole of Ironside with Docker Compose, without a Node toolchain on the h
 | `deploy/self-host/compose.yaml` | Generic single-host server install | Published, exact version |
 | `deploy/coolify.yaml` | Coolify service template (runbook: `docs/coolify.md`) | Published, exact version |
 
-Each runs four infrastructure services (Postgres, ClickHouse, Redis, MinIO) and three application services (`api`, `worker`, `web`). The application services are stateless; all state is in the infrastructure services. Services reach each other on the Compose network by service name and container port (`postgres:5432`, `clickhouse:8123`, `redis:6379`, `minio:9000`, `api:8788`).
+Each runs four infrastructure services (Postgres, ClickHouse, Redis, MinIO) and three application services (`api`, `worker`, `web`). All three pass `ALLOW_PRIVATE_IMPORT_EXPORT_DESTINATIONS` (default `true`) to both `api` and `worker`, which must agree on it; managed instances set it to `false` (`spec/scheduled-export-v1.md` and `spec/langfuse-importer-v1.md`, "Private addresses"). None of the files uses `env_file`, so Compose gives a container only the variables its file names, and a new setting must be listed in all three. The application services are stateless; all state is in the infrastructure services. Services reach each other on the Compose network by service name and container port (`postgres:5432`, `clickhouse:8123`, `redis:6379`, `minio:9000`, `api:8788`).
 
 ## Images
 
@@ -80,7 +80,7 @@ MIT (`LICENSE.md`). `packages/sdk/LICENSE.md` carries the same text so the npm p
 
 ## Verified
 
-`packages/storage/test/index.test.ts` covers `ensureBucket` creating a bucket and re-running as a no-op, a second client instance finding the bucket another created, and five concurrent calls against a new bucket. `packages/db/test/migrate-upgrade.test.ts` covers an in-place upgrade from a 0.3.0 database, concurrent starts applying an upgrade once, and refusing to start on an unknown or edited migration; the `migration-files.test.ts` files in `packages/db/test` and `packages/clickhouse/test` pin released checksums, numbering, and repeat-safe ClickHouse statements. The release workflow's `smoke-release` job boots each release's published images from the bundle.
+`apps/worker/test/private-destinations-config.test.ts` checks that all three Compose files pass `ALLOW_PRIVATE_IMPORT_EXPORT_DESTINATIONS` to `api` and `worker`, as `apps/worker/test/raw-retention-execution-config.test.ts` does for raw retention. `packages/storage/test/index.test.ts` covers `ensureBucket` creating a bucket and re-running as a no-op, a second client instance finding the bucket another created, and five concurrent calls against a new bucket. `packages/db/test/migrate-upgrade.test.ts` covers an in-place upgrade from a 0.3.0 database, concurrent starts applying an upgrade once, and refusing to start on an unknown or edited migration; the `migration-files.test.ts` files in `packages/db/test` and `packages/clickhouse/test` pin released checksums, numbering, and repeat-safe ClickHouse statements. The release workflow's `smoke-release` job boots each release's published images from the bundle.
 
 ## History
 
