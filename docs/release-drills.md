@@ -59,9 +59,14 @@ Follows [Back up a managed instance](coolify.md#back-up-a-managed-instance).
    cannot list or read `daily/`, nor reach another slug's prefixes. If `mc`
    needs more than the key allows, widen the policy only that far and write
    down why.
-4. Restore one copy into a new disposable Service
-   ([Restore an instance](coolify.md#restore-an-instance)) and compare the
-   counts.
+4. Run the [weekly check](coolify.md#check-the-copies-every-week) and check
+   that step 3 prints nothing. Then, with the server's key, overwrite the
+   `postgres.dump` of one copy, and check that step 3 prints its key.
+5. Restore the copy you overwrote, as it was before the overwrite, into a
+   new disposable Service
+   ([Restore an instance](coolify.md#restore-an-instance)), and compare the
+   counts. Check that the restore key cannot read another slug's prefixes,
+   and that `/root/ironside-restore.env` is gone afterwards.
 
 ### 3. Managed instances: roll out a release
 

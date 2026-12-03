@@ -289,15 +289,17 @@ To go back, restore the pre-update copy in the same Service; Ironside does
 not support downgrades. Everything written to Postgres and ClickHouse since
 the copy is lost, though traces ingested since then stay in the raw log.
 
-1. Write the operator key to `/root/ironside-operator.env` and run
-   `ironside-restore <uuid> pre-update/<slug>/<stamp>` with the copy from
-   step 2 ([Restore an instance](#restore-an-instance), steps 2 and 3). It
-   stops `api` and `worker` and replaces Postgres and ClickHouse with the
-   copy. Do not start them again: the new release would migrate the restored
-   database again.
-2. Set the old `IRONSIDE_VERSION` and Compose text in Coolify, redeploy, and
-   delete the operator key from the server.
-3. Check the instance as in step 4, with the old version.
+1. Make a restore key for the instance and write it to
+   `/root/ironside-restore.env` ([Restore an instance](#restore-an-instance),
+   step 2). Run `ironside-restore <uuid> pre-update/<slug>/<stamp>` with the
+   copy you noted before the update. It stops `api` and `worker` and replaces
+   Postgres and ClickHouse with the copy. Do not start them again: the new
+   release would migrate the restored database again.
+2. Delete `/root/ironside-restore.env` from the server and the restore key at
+   the provider, whether step 1 worked or not. If it failed, find out why and
+   start again at step 1 with a new key.
+3. Set the old `IRONSIDE_VERSION` and Compose text in Coolify, and redeploy.
+4. Check the instance as in step 4 of the update, with the old version.
 
 MinIO needs no restore: an update does not change the raw log.
 
@@ -324,44 +326,58 @@ commands below, with one schedule, one destination and one way to restore.
 
 Copies go to one S3-compatible bucket, `ironside-backups`, at a different
 provider from the Coolify servers, encrypted at rest by the provider, with
-versioning on. Two kinds of key reach it:
+versioning on. Three kinds of key reach it:
 
 | Key | Prefixes | Allowed |
 |---|---|---|
 | one per server, in `/etc/ironside-backup.env` | `daily/<slug>/`, `weekly/<slug>/` and `pre-update/<slug>/` of each instance on that server | write objects only: no list, read or delete |
 | the same | `raw/<slug>/` of each instance on that server | list, read, write and delete objects |
-| the operator's, kept off the servers except during a restore | the whole bucket | list and read objects and their versions |
+| one per restore, in `/root/ironside-restore.env` while the restore runs | `daily/<slug>/`, `weekly/<slug>/`, `pre-update/<slug>/` and `raw/<slug>/` of the one instance restored | list and read objects and their versions |
+| the operator's, never on a server | the whole bucket | list and read objects and their versions |
 
 No key can delete object versions or change the bucket's settings; only the
 provider account can, from the operator's machine. Each server key's policy
 names the slugs on that server: add a slug before the instance's first
-backup. The provider must support keys limited to prefixes and actions, as
-AWS S3 and MinIO policies do.
+backup. Make each restore key with the provider account just before the
+restore, and delete it at the provider when the restore ends, whether it
+worked or not. Where the provider can make a key expire, make it expire
+within a day too. The provider must support keys limited to prefixes and
+actions, as AWS S3 and MinIO policies do.
 
-So a server that is broken into cannot read any dump, nor reach the copies
-of instances on other servers. It can still overwrite its own instances'
-dated copies, whose earlier versions then stay for the noncurrent day below,
-and delete their raw copies, which stay as noncurrent versions for 30 days.
-The weekly check below looks for that.
+So outside a restore, a server that is broken into cannot read any dump, nor
+reach the copies of instances on other servers. During a restore on it, it
+can read the copies of the one instance restored, whose data that server
+holds, or is about to hold, anyway. It can still overwrite its own
+instances' dated copies, and delete or overwrite their raw copies. The
+earlier versions stay for the noncurrent days below, 14 for a dated copy and
+30 for a raw object, and the [weekly check](#check-the-copies-every-week)
+finds such changes while they stay, with the one exception it names.
+
+If a server may have been broken into, delete its key at the provider at
+once. Recover each of its instances onto another server
+([Restore an instance](#restore-an-instance)), from a copy the weekly check
+does not list or from a copy as it was before it was overwritten.
 
 | Prefix | Holds | Current versions expire | Noncurrent versions expire |
 |---|---|---|---|
-| `daily/<slug>/<stamp>/` | Postgres dump and ClickHouse backup, Monday to Saturday | 7 days after they were written | 1 day after |
-| `weekly/<slug>/<stamp>/` | the same, on Sunday | 28 days after | 1 day after |
-| `pre-update/<slug>/<stamp>/` | the same, taken by hand before an update | 28 days after | 1 day after |
+| `daily/<slug>/<stamp>/` | Postgres dump and ClickHouse backup, Monday to Saturday | 7 days after they were written | 14 days after |
+| `weekly/<slug>/<stamp>/` | the same, on Sunday | 28 days after | 14 days after |
+| `pre-update/<slug>/<stamp>/` | the same, taken by hand before an update | 28 days after | 14 days after |
 | `raw/<slug>/` | a mirror of the instance's `ironside-raw` bucket | never; the mirror follows the instance | 30 days after |
 
-With versioning on, an expired or deleted object only becomes a noncurrent
-version, and the noncurrent rule is what removes its data. Also remove
-delete markers left with no versions, where the provider allows it. A daily
-copy is gone from the bucket about 8 days after it was taken, and a weekly or
-pre-update copy about 29 days after. The raw mirror follows the instance,
-including deletions by raw retention: a deleted object stays 30 days as a
-noncurrent version, so a deletion can be undone for that long
-([Restore an instance](#restore-an-instance), step 5), and data that
-retention deleted is gone from the backups about 31 days after the instance
-deleted it. Providers run lifecycle rules about once a day, so each removal
-can come a day later.
+With versioning on, an expired, deleted or overwritten object only becomes a
+noncurrent version, and the noncurrent rule is what removes its data. Also
+remove delete markers left with no versions, where the provider allows it.
+A daily copy is gone from the bucket about 21 days after it was taken, and a
+weekly or pre-update copy about 42 days after. The 14 noncurrent days are two
+weekly checks: an overwritten copy is still there when the next check finds
+it, with a week to spare. The raw mirror follows the instance, including
+deletions by raw retention: a deleted object stays 30 days as a noncurrent
+version, so a deletion can be undone for that long
+([Restore an instance](#restore-an-instance), steps 2, 5 and 6), and data
+that retention deleted is gone from the backups about 31 days after the
+instance deleted it. Providers run lifecycle rules about once a day, so each
+removal can come a day later.
 
 Keep a recovery record for each instance off the server too: its slug,
 domain, Service uuid, version, and the value of `SERVICE_HEX_64_ENCRYPTION`,
@@ -448,19 +464,49 @@ instance from root's crontab at a quiet hour, with `weekly` on Sundays:
 The script stops at the first command that fails. Have cron mail its output
 to the operator. If it stops because `ironside-raw` shrank, find out why
 before it mirrors again. After the instance lost its MinIO data, restore the
-raw log ([Restore an instance](#restore-an-instance), step 5). After a
-project's raw retention was shortened, run it once by hand with
+raw log ([Restore an instance](#restore-an-instance), steps 2, 5 and 6).
+After a project's raw retention was shortened, run it once by hand with
 `IRONSIDE_BACKUP_ALLOW_SHRINK=yes`.
-
-Once a week, from your own machine with the operator key, check that every
-instance has a copy from the day before, and that
-`mc ls --recursive offsite/ironside-backups/raw/<slug>/ | wc -l` is close to
-the number of objects the last backup printed. Far fewer means objects were
-deleted from the copy: bring them back within 30 days with `--rewind`
-([Restore an instance](#restore-an-instance), step 5).
 
 Writing the backup and restore into the repository as tested scripts is a
 separate issue.
+
+### Check the copies every week
+
+Every week, from your own machine with the operator's key in `mc`'s
+`offsite` alias:
+
+1. Check that every instance has a copy from the day before, with
+   `mc ls offsite/ironside-backups/daily/<slug>/`, or `weekly/` on a Monday.
+2. Check that
+   `mc ls --recursive offsite/ironside-backups/raw/<slug>/ | wc -l` is close
+   to the number of objects the last backup of that instance printed. Far
+   fewer means objects were deleted from the copy.
+3. List every dated file and every raw event object stored more than once:
+
+   ```sh
+   mc ls --versions --recursive offsite/ironside-backups/ |
+     awk '$(NF-1) == "PUT" { print $NF }' |
+     grep -E '^((daily|weekly|pre-update)/|raw/[^/]+/raw/)' | sort | uniq -d
+   ```
+
+   It must print nothing. The backup writes each copy once, under a new
+   stamp, and an instance writes each raw event object once, under its batch
+   id, so a key printed here was overwritten. `mc ls --versions` ends each
+   line with `PUT` or `DEL` and the key; delete markers are not counted.
+   One exception: after you restore an instance's raw log (step 5 of the
+   restore), its next backup uploads every restored object again, because
+   the restore gave them a newer time. For the 30 days those versions stay,
+   the step lists that instance's raw objects and cannot find overwrites
+   among them; step 2 still finds deletions.
+
+If step 2 or 3 finds anything, treat the server as broken into
+([Where the copies go](#where-the-copies-go)) and act within the week: the
+earlier versions are gone 14 days after a dated copy was overwritten, and 30
+days after a raw object was. To restore a copy as it was before, give
+`ironside-restore` how long ago that was, such as `3d`; bring raw objects
+back with `--rewind` ([Restore an instance](#restore-an-instance), steps 2, 5
+and 6).
 
 ### Restore an instance
 
@@ -474,13 +520,15 @@ owned by root and executable:
 
 ```sh
 #!/bin/sh
-# ironside-restore <Service uuid> <copy, such as daily/acme/20261201T033000Z>
-# Replaces the Service's Postgres and ClickHouse with the copy and leaves its
-# api and worker stopped. Reads the operator key from /root/ironside-operator.env.
+# ironside-restore <Service uuid> <copy, such as daily/acme/20261201T033000Z> [how long ago, such as 3d]
+# Replaces the Service's Postgres and ClickHouse with the copy, or with the
+# copy as it was that long ago, and leaves its api and worker stopped. Reads
+# the restore key from /root/ironside-restore.env and leaves it there.
 set -eu
 umask 077
 UUID=$1
 COPY=$2
+REWIND=${3:-}
 BUCKET=ironside-backups
 mkdir -p /var/backups/ironside
 DIR=$(mktemp -d /var/backups/ironside/restore.XXXXXX)
@@ -489,10 +537,19 @@ ch() { docker exec -i "clickhouse-$UUID" sh -c 'clickhouse-client --user "$CLICK
 trap 'rm -rf "$DIR"' EXIT
 trap 'exit 1' HUP INT TERM
 
-docker run --rm --user 0 --env-file /root/ironside-operator.env -v "$DIR:/backup" --entrypoint mc "$MC_IMAGE" \
-  cp --recursive "offsite/$BUCKET/$COPY/" /backup/
+docker run --rm --user 0 --env-file /root/ironside-restore.env -v "$DIR:/backup" --entrypoint mc "$MC_IMAGE" \
+  cp --recursive ${REWIND:+--rewind "$REWIND"} "offsite/$BUCKET/$COPY/" /backup/
 test -s "$DIR/postgres.dump"
 test -d "$DIR/clickhouse"
+# The dump must read before anything is dropped.
+docker exec -i "postgres-$UUID" pg_restore --list < "$DIR/postgres.dump" > /dev/null
+
+# ClickHouse: stage the copy before anything is dropped. A new Service has no
+# backups directory yet, and the copy must belong to the server's user, which
+# reads it.
+docker exec "clickhouse-$UUID" sh -c 'rm -rf /var/lib/clickhouse/backups/restore && mkdir -p /var/lib/clickhouse/backups'
+docker cp "$DIR/clickhouse" "clickhouse-$UUID:/var/lib/clickhouse/backups/restore"
+docker exec "clickhouse-$UUID" chown -R clickhouse:clickhouse /var/lib/clickhouse/backups
 
 # Nothing may write while the data is replaced.
 docker stop "api-$UUID" "worker-$UUID"
@@ -503,12 +560,9 @@ docker exec "postgres-$UUID" sh -c 'dropdb -U "$POSTGRES_USER" --force "$POSTGRE
 docker exec -i "postgres-$UUID" sh -c 'pg_restore -U "$POSTGRES_USER" -d "$POSTGRES_DB" --single-transaction' \
   < "$DIR/postgres.dump"
 
-# ClickHouse: a new Service has no backups directory yet. The copy must belong
-# to the server's user, which reads it, before the database is replaced.
-docker exec "clickhouse-$UUID" sh -c 'rm -rf /var/lib/clickhouse/backups/restore && mkdir -p /var/lib/clickhouse/backups'
-docker cp "$DIR/clickhouse" "clickhouse-$UUID:/var/lib/clickhouse/backups/restore"
-docker exec "clickhouse-$UUID" chown -R clickhouse:clickhouse /var/lib/clickhouse/backups
-echo "DROP DATABASE ironside SYNC" | ch
+# ClickHouse: drop the database, so no table a newer release added survives,
+# then restore the staged copy. IF EXISTS lets a failed run be run again.
+echo "DROP DATABASE IF EXISTS ironside SYNC" | ch
 echo "RESTORE DATABASE ironside FROM File('/var/lib/clickhouse/backups/restore')" | ch
 docker exec "clickhouse-$UUID" rm -rf /var/lib/clickhouse/backups/restore
 
@@ -522,12 +576,22 @@ echo "restored $COPY into $UUID; api and worker are stopped"
    domain only the operator uses. To recover a lost instance instead, first
    comment out its lines in root's crontab, then delete its old Service in
    Coolify, use its slug and domain, set `SERVICE_HEX_64_ENCRYPTION` in the
-   new Service to the value in the recovery record and redeploy it. Below,
-   `NEW` is the new Service's uuid: `NEW=<uuid>`.
-2. Write the operator key, in the same `MC_HOST_offsite=...` form as the
-   server's key, to `/root/ironside-operator.env`, readable only by root.
+   new Service to the value in the recovery record and redeploy it. If the
+   instance may have been lost to a break-in, create the new Service on
+   another server (`COOLIFY_SERVER_UUID`),
+   [set that server up](#set-up-each-server), and add the slug to its key.
+   Below, `NEW` is the new Service's uuid: `NEW=<uuid>`.
+2. With the provider account, make a restore key that can list and read
+   objects and their versions under `daily/<slug>/`, `weekly/<slug>/`,
+   `pre-update/<slug>/` and `raw/<slug>/` of the instance whose copy you
+   restore, and nothing else
+   ([Where the copies go](#where-the-copies-go)). Write it, in the same
+   `MC_HOST_offsite=...` form as the server's key, to
+   `/root/ironside-restore.env` on the server, readable only by root.
 3. Run `ironside-restore "$NEW" daily/<slug>/<stamp>`, or a `weekly` or
-   `pre-update` copy. Coolify shows the Service as unhealthy until step 6.
+   `pre-update` copy. To restore a copy as it was before it was overwritten,
+   add how long ago that was, such as `3d`. Coolify shows the Service as
+   unhealthy until step 7.
 4. For a proof only, turn off every scheduled export, OTLP forward, webhook
    and import in the copy. The worker would otherwise run the source's: a
    forward without an auth header needs no secret, so it would send the
@@ -545,7 +609,7 @@ echo "restored $COPY into $UUID; api and worker are stopped"
    MC_IMAGE=$(docker inspect -f '{{.Config.Image}}' "minio-$NEW")
    export MC_HOST_dst="http://ironside:$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "minio-$NEW" |
      sed -n 's/^MINIO_ROOT_PASSWORD=//p')@localhost:9000"
-   run_mc() { docker run --rm --user 0 --env-file /root/ironside-operator.env -e MC_HOST_dst --network "container:minio-$NEW" --entrypoint mc "$MC_IMAGE" "$@"; }
+   run_mc() { docker run --rm --user 0 --env-file /root/ironside-restore.env -e MC_HOST_dst --network "container:minio-$NEW" --entrypoint mc "$MC_IMAGE" "$@"; }
    run_mc mirror "offsite/ironside-backups/raw/<slug>/" dst/ironside-raw
    run_mc ls --recursive "offsite/ironside-backups/raw/<slug>/raw/" | wc -l
    run_mc ls --recursive dst/ironside-raw/raw/ | wc -l
@@ -555,11 +619,14 @@ echo "restored $COPY into $UUID; api and worker are stopped"
    days, such as before objects were deleted from the copy, copy it with
    `--rewind` instead of the mirror, here as it was 3 days ago:
    `run_mc cp --recursive --rewind 3d "offsite/ironside-backups/raw/<slug>/" dst/ironside-raw/`.
-6. Start them again with `docker start "api-$NEW" "worker-$NEW"`, wait until
-   Coolify shows every container healthy, and delete
-   `/root/ironside-operator.env`. After recovering a lost instance, put its
-   crontab lines back with the new uuid.
-7. For a proof, compare the restored instance with the source. Set `SRC` to
+6. Delete `/root/ironside-restore.env` from the server and the restore key
+   at the provider. Do this whether steps 3 to 5 worked or not; to try
+   again, make a new key.
+7. Start them again with `docker start "api-$NEW" "worker-$NEW"` and wait
+   until Coolify shows every container healthy. After recovering a lost
+   instance, put its crontab lines back with the new uuid, on the server it
+   now runs on.
+8. For a proof, compare the restored instance with the source. Set `SRC` to
    the source's uuid, and send no traces to it between the backup and this
    count:
 

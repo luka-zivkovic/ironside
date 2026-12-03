@@ -1,16 +1,20 @@
 import { readdir, readFile } from "node:fs/promises";
+import { rawObjectKey } from "@ironside/shared";
 import { describe, expect, it } from "vitest";
 import { composeService, composeServiceNames, yamlBlock } from "./support/compose.js";
 
 const root = new URL("../../../", import.meta.url);
 const read = (path: string) => readFile(new URL(path, root), "utf8");
 
-/** The text of docs/coolify.md from one heading to the next heading of the same level. */
-const section = (docs: string, heading: string) => {
-  const start = docs.indexOf(`\n## ${heading}\n`);
+/**
+ * The text of docs/coolify.md from one heading to the next heading of the same
+ * level or higher. A single `#` starts only the title, and shell comments.
+ */
+const section = (docs: string, heading: string, level = 2) => {
+  const start = docs.indexOf(`\n${"#".repeat(level)} ${heading}\n`);
   if (start === -1) throw new Error(`docs/coolify.md has no section ${heading}`);
-  const end = docs.indexOf("\n## ", start + 1);
-  return docs.slice(start, end === -1 ? undefined : end);
+  const end = docs.slice(start + 1).search(new RegExp(`\\n#{2,${level}} `));
+  return docs.slice(start, end === -1 ? undefined : start + 1 + end);
 };
 
 /** The managed-instance runbook: rollout, backup and restore. */
@@ -29,6 +33,30 @@ const environment = (compose: string, name: string) => {
     : "";
   return `${yamlBlock(service, "environment", 4) ?? ""}\n${shared}`;
 };
+
+/** The script in the runbook whose usage line starts `# <name> `. */
+const script = (docs: string, name: string) => {
+  const start = docs.indexOf(`#!/bin/sh\n# ${name} `);
+  if (start === -1) throw new Error(`docs/coolify.md has no script ${name}`);
+  return docs.slice(start, docs.indexOf("\n```", start));
+};
+
+/** A script's commands, without its comment lines. */
+const commands = (text: string) =>
+  text
+    .split("\n")
+    .filter((line) => !line.trimStart().startsWith("#"))
+    .join("\n");
+
+/** Where each text first appears, failing on any that is missing. */
+const positions = (text: string, parts: string[]) =>
+  parts.map((part) => {
+    const index = text.indexOf(part);
+    if (index === -1) throw new Error(`missing: ${part}`);
+    return index;
+  });
+
+const ascending = (numbers: number[]) => [...numbers].sort((a, b) => a - b);
 
 // GitHub's heading anchors: lower case, punctuation dropped, spaces to dashes.
 const anchor = (heading: string) =>
@@ -139,20 +167,93 @@ describe("Managed-instance runbook in docs/coolify.md", () => {
     const files = (await readdir(migrations)).filter((file) => file.endsWith(".sql")).sort();
     const sql = (await Promise.all(files.map((file) => readFile(new URL(file, migrations), "utf8")))).join("\n");
 
-    // Tables the scheduler claims work from: those with a next_run_at column.
+    // Tables the scheduler claims work from: those with a next_run_at column,
+    // whether created with it or given it by any clause of an alter table.
     const scheduled = new Set([
-      ...[...sql.matchAll(/create table (?:if not exists )?(\w+) \(([\s\S]*?)\n\);/g)]
-        .filter(([, , body = ""]) => /\bnext_run_at\b/.test(body))
-        .map((match) => match[1]),
-      ...[...sql.matchAll(/alter table (\w+)\s+add column (?:if not exists )?next_run_at\b/g)].map((match) => match[1])
+      ...[...sql.matchAll(/create table (?:if not exists )?(\w+) \(([\s\S]*?)\n\);/gi)]
+        .filter(([, , body = ""]) => /\bnext_run_at\b/i.test(body))
+        .map((match) => match[1]?.toLowerCase()),
+      ...[...sql.matchAll(/alter table (?:if exists )?(\w+)([^;]*);/gi)]
+        .filter(([, , body = ""]) => /\badd column (?:if not exists )?next_run_at\b/i.test(body))
+        .map((match) => match[1]?.toLowerCase())
     ]);
     expect(scheduled.size).toBeGreaterThanOrEqual(4);
 
-    const disabled = [...docs.matchAll(/update (\w+) set enabled = false/g)];
-    expect(new Set(disabled.map((match) => match[1]))).toEqual(scheduled);
-    const start = docs.indexOf('docker start "api-$NEW" "worker-$NEW"');
-    expect(start).toBeGreaterThan(-1);
-    for (const match of disabled) expect(match.index).toBeLessThan(start);
+    // One psql run in the restored Service turns them all off.
+    const runs = [...docs.matchAll(/echo "((?:update \w+ set enabled = false; ?)+)" \|\s+docker exec -i "([a-z]+)-\$([A-Z]+)" sh -c 'psql /g)];
+    expect(runs.length).toBe(1);
+    const [run] = runs;
+    expect([run?.[2], run?.[3]]).toEqual(["postgres", "NEW"]);
+    const disabled = [...(run?.[1] ?? "").matchAll(/update (\w+) set enabled = false/g)].map((match) => match[1]);
+    expect(new Set(disabled)).toEqual(scheduled);
+    const [updates = 0, start = 0] = positions(docs, [run?.[0] ?? "", 'docker start "api-$NEW" "worker-$NEW"']);
+    expect(updates).toBeLessThan(start);
+  });
+
+  it("checks and stages the copy before ironside-restore drops anything, and leaves api and worker stopped", async () => {
+    const restore = commands(script(await runbook(), "ironside-restore"));
+
+    expect(restore).not.toContain("docker start");
+    expect(restore).not.toContain("--clean");
+    expect(restore).toContain("set -eu");
+    const order = positions(restore, [
+      'test -s "$DIR/postgres.dump"',
+      'test -d "$DIR/clickhouse"',
+      "pg_restore --list",
+      "mkdir -p /var/lib/clickhouse/backups",
+      'docker cp "$DIR/clickhouse" "clickhouse-$UUID:',
+      "chown -R clickhouse:clickhouse /var/lib/clickhouse/backups",
+      'docker stop "api-$UUID" "worker-$UUID"',
+      "dropdb ",
+      "createdb ",
+      "pg_restore -U",
+      "DROP DATABASE IF EXISTS ironside SYNC",
+      "RESTORE DATABASE ironside FROM"
+    ]);
+    expect(order).toEqual(ascending(order));
+    expect(restore).toMatch(/pg_restore -U [^\n]*--single-transaction/);
+  });
+
+  it("keeps the operator's key off the servers and deletes each restore key before api and worker start", async () => {
+    const docs = await read("docs/coolify.md");
+    const rollout = section(docs, "Roll out a release to managed instances");
+    const restore = section(docs, "Restore an instance", 3);
+
+    // Commands on a server read only the server's key or the restore key.
+    const files = [...(await runbook()).matchAll(/--env-file (\S+)/g)].map((match) => match[1]);
+    expect(new Set(files)).toEqual(new Set(["/etc/ironside-backup.env", "/root/ironside-restore.env"]));
+    // ironside-restore leaves the key for the MinIO step, which runs after it.
+    expect(commands(script(docs, "ironside-restore"))).not.toMatch(/(?<![-\w])rm [^\n]*ironside-restore\.env/);
+
+    const deleted = "Delete `/root/ironside-restore.env` from the server and the restore key";
+    const lastUse = restore.lastIndexOf("--env-file /root/ironside-restore.env");
+    const [steps = 0, deletion = 0, start = 0] = positions(restore, ["\n1. ", deleted, 'docker start "api-$NEW" "worker-$NEW"']);
+    expect(lastUse).toBeGreaterThan(steps);
+    expect(deletion).toBeGreaterThan(lastUse);
+    expect(start).toBeGreaterThan(deletion);
+
+    const back = positions(rollout, ["ironside-restore <uuid> pre-update/", deleted, "Set the old `IRONSIDE_VERSION`"]);
+    expect(back).toEqual(ascending(back));
+  });
+
+  it("checks every prefix the backup writes for overwritten keys while their earlier versions are kept", async () => {
+    const docs = await runbook();
+    const kinds = /^# ironside-backup <slug> <Service uuid> \[([a-z|-]+)\]$/m.exec(docs)?.[1]?.split("|");
+    expect(kinds).toEqual(["daily", "weekly", "pre-update"]);
+
+    const check = /mc ls --versions --recursive offsite\/ironside-backups\/ \|[\s\S]*?grep -E '([^']+)' \| sort \| uniq -d/.exec(docs);
+    expect(check).not.toBeNull();
+    const listed = new RegExp(check?.[1] ?? "$^");
+    for (const kind of kinds ?? []) expect(listed.test(`${kind}/acme/20261201T033000Z/postgres.dump`)).toBe(true);
+    // The mirror puts the instance's bucket under raw/<slug>/.
+    expect(listed.test(`raw/acme/${rawObjectKey("proj_1", new Date("2026-12-01T00:00:00Z"), "batch_1")}`)).toBe(true);
+    expect(listed.test("raw/acme/pending-ingest/.internal/cursor.json")).toBe(false);
+
+    // Noncurrent versions of each dated prefix outlast the week between checks.
+    for (const kind of kinds ?? []) {
+      const days = new RegExp(`^\\| \`${kind}/<slug>/<stamp>/\` \\|[^|]+\\|[^|]+\\| (\\d+) days? after \\|$`, "m").exec(docs)?.[1];
+      expect(Number(days)).toBeGreaterThan(7);
+    }
   });
 
   it("links only to sections that exist", async () => {

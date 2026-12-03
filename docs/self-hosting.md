@@ -152,7 +152,7 @@ All configuration is environment variables, set directly on the `api`/`worker` s
 
 ## Backups and restore
 
-Three stores hold three different kinds of data; back them up independently. Every command below was run and verified against this compose stack (including the restores — an untested backup is a hope, not a plan), except the steps that drop the Postgres and ClickHouse databases before a restore, which were added later; the first [release drill](release-drills.md) runs them. Copy all backup artifacts **off-host**; a backup sitting next to the data it protects is not disaster recovery.
+Three stores hold three different kinds of data; back them up independently. Every command below was run and verified against this compose stack (including the restores — an untested backup is a hope, not a plan), except the restore steps added later that check the dump, drop the Postgres and ClickHouse databases, and wait to start `api` and `worker` until both are restored; the first [release drill](release-drills.md) runs them. Copy all backup artifacts **off-host**; a backup sitting next to the data it protects is not disaster recovery.
 
 **What lives where:**
 
@@ -169,15 +169,17 @@ Three stores hold three different kinds of data; back them up independently. Eve
 docker exec ironside-postgres-1 pg_dump -U ironside -d ironside --format=custom > ironside-pg-$(date +%F).dump
 ```
 
-Restore into a fresh database (stop `api`/`worker` first so migrations/writes don't race the restore). Drop and create the database first rather than using `pg_restore --clean`: `--clean` drops only what is in the dump, so tables a newer release added would survive, and going back to the older release would leave a database the next upgrade cannot migrate:
+Restore into a fresh database (stop `api`/`worker` first so migrations/writes don't race the restore). Drop and create the database first rather than using `pg_restore --clean`: `--clean` drops only what is in the dump, so tables a newer release added would survive, and going back to the older release would leave a database the next upgrade cannot migrate. Check that the dump reads before dropping anything:
 
 ```sh
 docker compose stop api worker
+docker exec -i ironside-postgres-1 pg_restore --list < ironside-pg-YYYY-MM-DD.dump > /dev/null
 docker exec ironside-postgres-1 dropdb -U ironside --force ironside
 docker exec ironside-postgres-1 createdb -U ironside ironside
 cat ironside-pg-YYYY-MM-DD.dump | docker exec -i ironside-postgres-1 pg_restore -U ironside -d ironside --single-transaction
-docker compose start api worker
 ```
+
+Leave `api` and `worker` stopped. Restore ClickHouse too if it needs it, then start them on the release the backup was taken with: `docker compose up -d`. A newer release would migrate the restored database again, and the older one would then refuse to start.
 
 **Critical caveat — the encryption secret:** export/forward/webhook/import-source credentials in Postgres are AES-256-GCM ciphertext encrypted with `IRONSIDE_ENCRYPTION_SECRET`. A Postgres backup restored into an environment with a *different* secret leaves every stored credential undecryptable (scheduled runs will fail with decryption errors until each destination/source is reconnected). Back up the secret alongside the dump — in your secret manager, not next to the dump file.
 
@@ -201,7 +203,7 @@ docker exec ironside-clickhouse-1 clickhouse-client --user ironside --password i
 # real restore (into the live database name), with api/worker stopped;
 # drop the database first, so no table a newer release added survives:
 docker exec ironside-clickhouse-1 clickhouse-client --user ironside --password ironside \
-  --query "DROP DATABASE ironside SYNC"
+  --query "DROP DATABASE IF EXISTS ironside SYNC"
 docker exec ironside-clickhouse-1 clickhouse-client --user ironside --password ironside \
   --query "RESTORE DATABASE ironside FROM File('/var/lib/clickhouse/backups/ironside-YYYY-MM-DD')"
 ```
