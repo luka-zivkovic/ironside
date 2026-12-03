@@ -54,8 +54,11 @@ Follows [Back up a managed instance](coolify.md#back-up-a-managed-instance).
    script needs a release later than 0.4.1; until one is published, install
    0.4.1 by hand ([Install](coolify.md#install)).
 2. Send the synthetic traces.
-3. Set up the off-server bucket, its lifecycle rules and the server's
-   backup job, and let it run for two nights.
+3. Set up the off-server bucket, its lifecycle rules, the server's key and
+   backup job, and let it run for two nights. Check that the server's key
+   cannot list or read `daily/`, nor reach another slug's prefixes. If `mc`
+   needs more than the key allows, widen the policy only that far and write
+   down why.
 4. Restore one copy into a new disposable Service
    ([Restore an instance](coolify.md#restore-an-instance)) and compare the
    counts.

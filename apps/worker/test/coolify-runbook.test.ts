@@ -1,8 +1,9 @@
-import { readFile } from "node:fs/promises";
+import { readdir, readFile } from "node:fs/promises";
 import { describe, expect, it } from "vitest";
 import { composeService, composeServiceNames, yamlBlock } from "./support/compose.js";
 
-const read = (path: string) => readFile(new URL(`../../../${path}`, import.meta.url), "utf8");
+const root = new URL("../../../", import.meta.url);
+const read = (path: string) => readFile(new URL(path, root), "utf8");
 
 /** The text of docs/coolify.md from one heading to the next heading of the same level. */
 const section = (docs: string, heading: string) => {
@@ -41,7 +42,7 @@ describe("Managed-instance runbook in docs/coolify.md", () => {
     const [docs, compose] = await Promise.all([runbook(), read("deploy/coolify.yaml")]);
     const services = composeServiceNames(compose);
 
-    const named = [...docs.matchAll(/\b([a-z]+)-(?:\$UUID|\$NEW|<uuid>)/g)].map((match) => match[1]);
+    const named = [...docs.matchAll(/\b([a-z]+)-(?:\$[A-Z]+|<uuid>)/g)].map((match) => match[1]);
     expect(new Set(named)).toEqual(new Set(["api", "worker", "web", "postgres", "clickhouse", "minio"]));
     for (const name of named) expect(services).toContain(name);
   });
@@ -51,7 +52,7 @@ describe("Managed-instance runbook in docs/coolify.md", () => {
 
     // Scripts run inside a container: docker exec [-i] "<name>-$X" sh -c '...'
     const scripts = [...docs.matchAll(/docker exec (?:-i )?"([a-z]+)-\$[A-Z]+" sh -c '([^']*)'/g)];
-    expect(scripts.length).toBeGreaterThanOrEqual(6);
+    expect(scripts.length).toBeGreaterThanOrEqual(8);
     // Values read from a container's configuration: docker inspect ... "<name>-$X" | sed -n 's/^VAR=//p'
     const inspected = [...docs.matchAll(/"([a-z]+)-\$[A-Z]+" \|\s+sed -n 's\/\^([A-Z_]+)=/g)];
     expect(inspected.length).toBe(2);
@@ -60,7 +61,9 @@ describe("Managed-instance runbook in docs/coolify.md", () => {
     expect(node.length).toBe(1);
 
     const uses = [
-      ...scripts.flatMap(([, name = "", script = ""]) => [...script.matchAll(/\$([A-Z_]+)/g)].map((m) => [name, m[1]])),
+      ...scripts.flatMap(([, name = "", script = ""]) =>
+        [...script.matchAll(/\$\{?([A-Z_][A-Z0-9_]*)\}?/g)].map((m) => [name, m[1]])
+      ),
       ...inspected.map(([, name = "", variable = ""]) => [name, variable]),
       ...node.flatMap(([, name = "", script = ""]) => [...script.matchAll(/process\.env\.([A-Z_]+)/g)].map((m) => [name, m[1]]))
     ];
@@ -68,7 +71,7 @@ describe("Managed-instance runbook in docs/coolify.md", () => {
     expect(missing).toEqual([]);
   });
 
-  it("backs up ClickHouse and MinIO where the Coolify Service keeps them", async () => {
+  it("backs up and restores ClickHouse under the path the Coolify Service allows", async () => {
     const [docs, compose] = await Promise.all([runbook(), read("deploy/coolify.yaml")]);
 
     const allowed = /<allowed_path>([^<]+)<\/allowed_path>/.exec(
@@ -78,16 +81,78 @@ describe("Managed-instance runbook in docs/coolify.md", () => {
     const files = [...docs.matchAll(/File\('([^']+)'\)/g)].map((match) => match[1] ?? "");
     expect(files.length).toBe(2);
     for (const file of files) expect(file.startsWith(allowed ?? "")).toBe(true);
-    expect(docs).toContain(`docker cp "clickhouse-$UUID:${allowed}$STAMP"`);
-
-    expect(compose).toContain("S3_BUCKET: ${S3_BUCKET:-ironside-raw}");
-    expect(compose).toContain("MINIO_ROOT_USER: ironside\n");
-    expect(docs).toContain("mirror --overwrite --remove src/ironside-raw");
-    expect(docs).toContain('"http://ironside:$(docker inspect');
+    // docker cp out of the container after BACKUP, and into it before RESTORE.
+    const copied = [...docs.matchAll(/"clickhouse-\$[A-Z]+:([^"]+)"/g)].map((match) => match[1] ?? "");
+    expect(copied.length).toBe(2);
+    for (const path of copied) expect(path.startsWith(allowed ?? "")).toBe(true);
 
     // The recovery record keeps the secret that decrypts stored credentials.
     expect(compose).toContain("IRONSIDE_ENCRYPTION_SECRET: ${SERVICE_HEX_64_ENCRYPTION}");
     expect(docs).toContain("`SERVICE_HEX_64_ENCRYPTION`");
+  });
+
+  it("names the Compose file's bucket and MinIO user in every MinIO command", async () => {
+    const [docs, compose] = await Promise.all([runbook(), read("deploy/coolify.yaml")]);
+    const bucket = /^ +S3_BUCKET: \$\{S3_BUCKET:-([^}]+)\}$/m.exec(compose)?.[1];
+    const user = /^ +MINIO_ROOT_USER: (\S+)$/m.exec(environment(compose, "minio"))?.[1];
+    expect(bucket).toBeDefined();
+    expect(user).toBeDefined();
+
+    // The instance's bucket, as the backup (src/) and the restore (dst/) name it.
+    const buckets = [...docs.matchAll(/(?<![\w/])(?:src|dst)\/([^\s/"']+)/g)].map((match) => match[1]);
+    expect(buckets.length).toBeGreaterThanOrEqual(5);
+    expect(new Set(buckets)).toEqual(new Set([bucket]));
+    // The user in each MC_HOST_<alias>="http://<user>:$(docker inspect ...)..."
+    const users = [...docs.matchAll(/"http:\/\/([^:"]+):\$\(docker inspect/g)].map((match) => match[1]);
+    expect(users.length).toBe(2);
+    expect(new Set(users)).toEqual(new Set([user]));
+
+    // The off-server bucket is the same in both scripts and every step.
+    const assigned = [...docs.matchAll(/^BUCKET=(\S+)/gm)].map((match) => match[1]);
+    expect(assigned.length).toBe(2);
+    const literal = [...docs.matchAll(/\boffsite\/([^\s/"']+)/g)].map((match) => match[1]).filter((name) => name !== "$BUCKET");
+    expect(literal.length).toBeGreaterThanOrEqual(3);
+    expect(new Set([...assigned, ...literal]).size).toBe(1);
+  });
+
+  it("checks the ingest queue on the container and port that serve its metrics", async () => {
+    const [docs, compose] = await Promise.all([read("docs/coolify.md"), read("deploy/coolify.yaml")]);
+    const rollout = section(docs, "Roll out a release to managed instances");
+    const sources: Record<string, string> = { api: "apps/api/src/metrics.ts", worker: "apps/worker/src/metrics.ts" };
+
+    const checks = [...rollout.matchAll(/docker exec ([a-z]+)-<uuid> node -e "fetch\('http:\/\/127\.0\.0\.1:(\d+)\/metrics'/g)];
+    expect(checks.length).toBe(1);
+    const [, name = "", port = ""] = checks[0] ?? [];
+    const ports = [...environment(compose, name).matchAll(/^ +(?:PORT|METRICS_PORT): "?(\d+)"?$/gm)].map((match) => match[1]);
+    expect(ports).toContain(port);
+
+    const source = await read(sources[name] ?? "");
+    const defined = new Set([...source.matchAll(/name: "(ironside_[a-z_]+)"/g)].map((match) => match[1]));
+    const metrics = new Set([...rollout.matchAll(/\bironside_[a-z_]+\b/g)].map((match) => match[0]));
+    expect(metrics).toEqual(new Set(["ironside_ingest_queue_waiting", "ironside_ingest_queue_failed"]));
+    expect([...metrics].filter((metric) => !defined.has(metric))).toEqual([]);
+  });
+
+  it("turns off every scheduled rule in a proof restore before the worker starts", async () => {
+    const docs = await runbook();
+    const migrations = new URL("packages/db/migrations/", root);
+    const files = (await readdir(migrations)).filter((file) => file.endsWith(".sql")).sort();
+    const sql = (await Promise.all(files.map((file) => readFile(new URL(file, migrations), "utf8")))).join("\n");
+
+    // Tables the scheduler claims work from: those with a next_run_at column.
+    const scheduled = new Set([
+      ...[...sql.matchAll(/create table (?:if not exists )?(\w+) \(([\s\S]*?)\n\);/g)]
+        .filter(([, , body = ""]) => /\bnext_run_at\b/.test(body))
+        .map((match) => match[1]),
+      ...[...sql.matchAll(/alter table (\w+)\s+add column (?:if not exists )?next_run_at\b/g)].map((match) => match[1])
+    ]);
+    expect(scheduled.size).toBeGreaterThanOrEqual(4);
+
+    const disabled = [...docs.matchAll(/update (\w+) set enabled = false/g)];
+    expect(new Set(disabled.map((match) => match[1]))).toEqual(scheduled);
+    const start = docs.indexOf('docker start "api-$NEW" "worker-$NEW"');
+    expect(start).toBeGreaterThan(-1);
+    for (const match of disabled) expect(match.index).toBeLessThan(start);
   });
 
   it("links only to sections that exist", async () => {
