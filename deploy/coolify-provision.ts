@@ -118,12 +118,12 @@ function parseInputs(argv: string[], limitDefaults: Map<string, string>): Inputs
     if (!limitDefaults.has(key)) {
       throw new UsageError(`--set ${key}: not a limit in deploy/coolify.yaml; known: ${[...limitDefaults.keys()].join(", ")}`);
     }
-    const valid = key.endsWith("_MEMORY_LIMIT")
-      ? /^\d+(?:\.\d+)?(?:b|k|m|g|kb|mb|gb)$/i.test(value)
-      : /^\d+(?:\.\d+)?$/.test(value) && Number(value) > 0;
+    // Docker reads a limit of zero as no limit at all.
+    const memory = key.endsWith("_MEMORY_LIMIT");
+    const valid = (memory ? /^\d+(?:\.\d+)?(?:b|k|m|g|kb|mb|gb)$/i : /^\d+(?:\.\d+)?$/).test(value) && Number.parseFloat(value) > 0;
     if (!valid) {
       throw new UsageError(
-        `--set ${key}: ${key.endsWith("_MEMORY_LIMIT") ? "memory takes a value such as 768m or 4g" : "CPU takes a number of CPUs such as 0.5 or 2"}`
+        `--set ${key}: ${memory ? "memory takes a size above zero such as 768m or 4g" : "CPU takes a number of CPUs above zero such as 0.5 or 2"}`
       );
     }
     overrides.set(key, value);
@@ -224,6 +224,7 @@ async function provision(inputs: Inputs, settings: Settings, compose: string): P
   }
 
   let uuid: string;
+  let saved: Map<string, string>;
   const existing = matches[0];
   if (existing === undefined) {
     if (inputs.dryRun) {
@@ -255,17 +256,17 @@ async function provision(inputs: Inputs, settings: Settings, compose: string): P
     await coolify("PATCH", `/services/${uuid}/envs/bulk`, {
       data: [...desired].map(([key, value]) => ({ key, value }))
     });
-    const saved = await savedEnvs(coolify, uuid);
-    const missing = generatedSecretsOf(compose).filter((key) => !saved.get(key));
-    if (missing.length > 0) throw new Error(`Coolify did not generate ${missing.join(", ")} for ${name} (${uuid})`);
+    saved = await savedEnvs(coolify, uuid);
     const differences = await differencesFrom(coolify, uuid, saved, desired, inputs.domain);
     if (differences.length > 0) throw new Error(`Coolify did not save the settings of ${name} (${uuid}):\n${differences.join("\n")}`);
-    console.log(`Created ${name} (${uuid}); Coolify generated ${generatedSecretsOf(compose).length} secrets`);
+    console.log(`Created ${name} (${uuid})`);
   } else {
     uuid = existing.uuid;
-    const saved = await savedEnvs(coolify, uuid);
+    saved = await savedEnvs(coolify, uuid);
     if (!saved.has(COMPOSE_MARKER)) {
-      throw new Error(`${name} (${uuid}) exists but this script did not configure it; finish or delete it in Coolify`);
+      throw new Error(
+        `${name} (${uuid}) exists but this script did not configure it. If an earlier run stopped right after creating it, nothing was deployed: delete it in Coolify and run this again`
+      );
     }
     const differences = await differencesFrom(coolify, uuid, saved, desired, inputs.domain);
     if (differences.length > 0) {
@@ -275,6 +276,18 @@ async function provision(inputs: Inputs, settings: Settings, compose: string): P
     }
     console.log(`${name} (${uuid}) already exists with these settings`);
   }
+
+  // Checked on every run, not only the one that creates the Service: a run
+  // that stops here has already saved the settings and the marker, and the
+  // next one must not deploy the Service or run owner setup either.
+  const secrets = generatedSecretsOf(compose);
+  const missing = secrets.filter((key) => !saved.get(key));
+  if (missing.length > 0) {
+    throw new Error(
+      `${name} (${uuid}) has no value for ${missing.join(", ")}, which Coolify generates from the Compose file; stopped before deploying it or running owner setup`
+    );
+  }
+  console.log(`Coolify generated all ${secrets.length} secrets of ${name}`);
 
   const statuses = await appStatuses(coolify, uuid);
   if (statuses.every(([, status]) => status === HEALTHY)) {
@@ -394,6 +407,7 @@ async function ownerSetup(inputs: Inputs, settings: Settings, uuid: string): Pro
   console.log(`  Setup link: ${link}`);
   console.log(`  Setup code: ${code}`);
   if (expires !== undefined) console.log(`  Expires: ${expires}`);
+  console.log("Running this script again issues a new code and cancels this one.");
   return 0;
 }
 

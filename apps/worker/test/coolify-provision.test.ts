@@ -40,15 +40,18 @@ interface FakeCoolify {
   statusAfterStart: string;
   /** False answers as Coolify does for a token without read:sensitive. */
   showValues: boolean;
+  /** A secret Coolify leaves empty when it creates a Service. */
+  emptySecret: string | undefined;
   close: () => Promise<void>;
 }
 
 /** Fills in the environment as Coolify does when it parses a new Service's Compose file. */
-function coolifyEnvFor(compose: string, webUrl: string): Map<string, string> {
+function coolifyEnvFor(compose: string, webUrl: string, emptySecret: string | undefined): Map<string, string> {
   const envs = new Map<string, string>();
   for (const [, key, operator, fallback] of compose.matchAll(/\$\{([A-Z0-9_]+)(:-|:\?|-)?([^}]*)\}/g)) {
     if (key === undefined || envs.has(key)) continue;
-    if (/^SERVICE_(PASSWORD|HEX)_/.test(key)) envs.set(key, randomBytes(24).toString("hex"));
+    if (key === emptySecret) envs.set(key, "");
+    else if (/^SERVICE_(PASSWORD|HEX)_/.test(key)) envs.set(key, randomBytes(24).toString("hex"));
     else if (key === "SERVICE_URL_WEB") envs.set(key, webUrl);
     else envs.set(key, operator === ":-" || operator === "-" ? (fallback ?? "") : "");
   }
@@ -63,7 +66,8 @@ async function startFakeCoolify(): Promise<FakeCoolify> {
     envs: new Map(),
     apps: new Map(),
     statusAfterStart: "running:healthy",
-    showValues: true
+    showValues: true,
+    emptySecret: undefined
   };
 
   const server: Server = createServer((request, response) => {
@@ -88,7 +92,7 @@ async function startFakeCoolify(): Promise<FakeCoolify> {
         const webUrl = input.urls.find((url) => url.name === "web")?.url ?? "";
         const compose = Buffer.from(input.docker_compose_raw, "base64").toString("utf8");
         fake.services.push({ uuid, name: input.name });
-        fake.envs.set(uuid, coolifyEnvFor(compose, webUrl));
+        fake.envs.set(uuid, coolifyEnvFor(compose, webUrl, fake.emptySecret));
         fake.apps.set(uuid, [
           { name: "web", fqdn: webUrl, status: "exited" },
           { name: "api", fqdn: null, status: "exited" },
@@ -141,6 +145,10 @@ beforeEach(async () => {
     [
       "#!/bin/sh",
       'printf "%s\\n" "$@" >> "$FAKE_SSH_LOG"',
+      'if [ "$FAKE_SSH_MODE" = fail ]; then',
+      '  echo "ssh: connect to host coolify.example.com port 22: Connection refused" >&2',
+      "  exit 255",
+      "fi",
       'if [ "$FAKE_SSH_MODE" = closed ]; then',
       '  echo "Owner setup is already complete. Use the owner-recovery command if access was lost." >&2',
       "  exit 1",
@@ -238,6 +246,7 @@ describe("deploy/coolify-provision.ts", () => {
     expect(result.stdout).toContain("Setup link: https://acme.example.com/setup");
     expect(result.stdout).toContain(`Setup code: ${SETUP_CODE}`);
     expect(result.stdout).toContain("Expires: 2026-12-03T12:15:00.000Z");
+    expect(result.stdout).toContain("Running this script again issues a new code and cancels this one.");
 
     const printed = result.stdout + result.stderr;
     expect(secrets()).toHaveLength(6);
@@ -309,6 +318,91 @@ describe("deploy/coolify-provision.ts", () => {
     expect(await sshCalls()).toEqual([]);
   });
 
+  it("neither deploys nor runs owner setup on a dry run against a stopped Service", async () => {
+    expect((await provision(BASE_ARGS)).code).toBe(0);
+    for (const app of coolify.apps.get("svc1abc") ?? []) app.status = "exited";
+    coolify.requests.length = 0;
+    await rm(sshLog, { force: true });
+
+    const result = await provision([...BASE_ARGS, "--dry-run"]);
+
+    expect(result.stderr).toBe("");
+    expect(result.code).toBe(0);
+    expect(changes()).toEqual([]);
+    expect(await sshCalls()).toEqual([]);
+    expect(result.stdout).toContain(
+      "Dry run: ironside-acme is not healthy (web exited, api exited, worker exited); would deploy it and wait for it"
+    );
+    expect(result.stdout).toContain("Dry run: would run owner setup over ssh root@coolify.example.com");
+  });
+
+  it("does not run owner setup on a dry run against a healthy Service", async () => {
+    expect((await provision(BASE_ARGS)).code).toBe(0);
+    coolify.requests.length = 0;
+    await rm(sshLog, { force: true });
+
+    const result = await provision([...BASE_ARGS, "--dry-run"]);
+
+    expect(result.code).toBe(0);
+    expect(changes()).toEqual([]);
+    expect(await sshCalls()).toEqual([]);
+    expect(result.stdout).toContain("ironside-acme is healthy");
+    expect(result.stdout).toContain("Dry run: would run owner setup over ssh root@coolify.example.com");
+    expect(result.stdout).not.toContain("Setup code");
+  });
+
+  it("deploys a stopped Service again on a rerun", async () => {
+    expect((await provision(BASE_ARGS)).code).toBe(0);
+    for (const app of coolify.apps.get("svc1abc") ?? []) app.status = "exited";
+    coolify.requests.length = 0;
+
+    const result = await provision(BASE_ARGS);
+
+    expect(result.code).toBe(0);
+    expect(changes().map(({ method, path }) => `${method} ${path}`)).toEqual(["POST /api/v1/services/svc1abc/start"]);
+    expect(result.stdout).toContain("Deploying ironside-acme");
+    expect(result.stdout).toContain(`Setup code: ${SETUP_CODE}`);
+  });
+
+  it("stops before deploying or owner setup on every run while a secret is missing", async () => {
+    coolify.emptySecret = "SERVICE_PASSWORD_REDIS";
+
+    const first = await provision(BASE_ARGS);
+    expect(first.code).toBe(1);
+    expect(first.stderr).toContain("ironside-acme (svc1abc) has no value for SERVICE_PASSWORD_REDIS");
+    coolify.requests.length = 0;
+
+    // The first run saved the settings and the marker, so the rerun finds a
+    // configured Service and must check the secrets again.
+    const second = await provision(BASE_ARGS);
+    expect(second.code).toBe(1);
+    expect(second.stderr).toContain("ironside-acme (svc1abc) has no value for SERVICE_PASSWORD_REDIS");
+    expect(changes()).toEqual([]);
+    expect(await sshCalls()).toEqual([]);
+  });
+
+  it("stops before owner setup when a secret of a running Service is empty", async () => {
+    expect((await provision(BASE_ARGS)).code).toBe(0);
+    coolify.envs.get("svc1abc")?.set("SERVICE_HEX_64_ENCRYPTION", "");
+    coolify.requests.length = 0;
+    await rm(sshLog, { force: true });
+
+    const result = await provision(BASE_ARGS);
+
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain("ironside-acme (svc1abc) has no value for SERVICE_HEX_64_ENCRYPTION");
+    expect(changes()).toEqual([]);
+    expect(await sshCalls()).toEqual([]);
+  });
+
+  it("fails when owner setup fails over ssh", async () => {
+    const result = await provision(BASE_ARGS, { FAKE_SSH_MODE: "fail" });
+
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain("Owner setup over ssh exited 255: ssh: connect to host coolify.example.com port 22");
+    expect(result.stdout).not.toContain("Setup code");
+  });
+
   it("prints the owner-setup command when COOLIFY_SSH is not set", async () => {
     const result = await provision(BASE_ARGS, { COOLIFY_SSH: "" });
 
@@ -350,6 +444,7 @@ describe("deploy/coolify-provision.ts", () => {
     const unknown = await provision(BASE_ARGS);
     expect(unknown.code).toBe(1);
     expect(unknown.stderr).toContain("ironside-acme (manual1) exists but this script did not configure it");
+    expect(unknown.stderr).toContain("delete it in Coolify and run this again");
 
     coolify.services.push({ uuid: "manual2", name: "ironside-acme" });
     const duplicate = await provision(BASE_ARGS);
@@ -365,7 +460,9 @@ describe("deploy/coolify-provision.ts", () => {
       [["--slug", "Acme", "--domain", "acme.example.com", "--version", "0.5.0"], {}, "--slug must be"],
       [["--slug", "acme", "--domain", "https://acme.example.com", "--version", "0.5.0"], {}, "--domain must be"],
       [[...BASE_ARGS, "--set", "IRONSIDE_SIDECAR_MEMORY_LIMIT=1g"], {}, "not a limit in deploy/coolify.yaml"],
-      [[...BASE_ARGS, "--set", "IRONSIDE_API_MEMORY_LIMIT=lots"], {}, "memory takes a value such as 768m"],
+      [[...BASE_ARGS, "--set", "IRONSIDE_API_MEMORY_LIMIT=lots"], {}, "memory takes a size above zero such as 768m"],
+      [[...BASE_ARGS, "--set", "IRONSIDE_CLICKHOUSE_MEMORY_LIMIT=0g"], {}, "memory takes a size above zero such as 768m"],
+      [[...BASE_ARGS, "--set", "IRONSIDE_API_CPU_LIMIT=0"], {}, "CPU takes a number of CPUs above zero"],
       [BASE_ARGS, { COOLIFY_TOKEN: "" }, "COOLIFY_TOKEN is not set"],
       [BASE_ARGS, { COOLIFY_URL: "http://coolify.example.com" }, "COOLIFY_URL must use https"]
     ];

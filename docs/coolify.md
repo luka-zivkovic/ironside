@@ -81,8 +81,9 @@ For the slug `acme`, the script:
 1. creates a Service named `ironside-acme` from the checkout's
    `deploy/coolify.yaml`, with `https://acme.example.com` as the `web` domain.
    `WEB_ORIGINS` follows from that domain.
-2. leaves the secrets to Coolify, which generates them from the Compose file,
-   and checks that each exists. It never sets, reads out or prints one.
+2. leaves the secrets to Coolify, which generates them from the Compose file.
+   On every run, before it deploys or runs owner setup, it checks that each
+   has a value. It never sets, reads out or prints one.
 3. sets `IRONSIDE_VERSION`, `ALLOW_PRIVATE_IMPORT_EXPORT_DESTINATIONS=false`
    and all 14 [resource limits](#resource-limits), at their defaults unless
    `--set` overrides one, such as `--set IRONSIDE_CLICKHOUSE_MEMORY_LIMIT=4g`.
@@ -106,7 +107,11 @@ If the Service was never deployed or stopped, it deploys it. If the domain,
 version, a limit or the Compose file differ from the saved Service, it lists
 the differences and stops without changing anything; updates follow
 [Update an instance](#update-an-instance). `--dry-run` only reads from
-Coolify and prints what the script would do.
+Coolify, never runs owner setup, and prints what the script would do.
+
+If a run stops right after creating the Service, before it saves the
+settings, later runs refuse that Service as one the script did not configure.
+Nothing was deployed: delete the Service in Coolify and run the script again.
 
 The script was tested against a fake Coolify API, not a real Coolify. Check
 the first instance it creates in Coolify's UI.
