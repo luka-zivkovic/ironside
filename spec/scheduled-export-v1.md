@@ -1,6 +1,6 @@
 # Scheduled Export v1
 
-Status: implemented. Owner: `packages/db/src/export-configs.ts`, `apps/worker/src/exporters/`, `packages/shared/src/encryption.ts`.
+Status: implemented. Owner: `packages/db/src/export-configs.ts`, `apps/worker/src/exporters/`, `packages/shared/src/encryption.ts`, `packages/storage/src/index.ts` (the `connection` option).
 
 ## Purpose
 
@@ -30,9 +30,19 @@ Object names are `<prefix>/<name>` with a run name of `export-<timestamp>`.
 
 The `export_configs` table holds per-project named destinations: bucket/endpoint/region/access key, an optional `TraceFilter`-shaped filter, and the output `format` (`parquet` | `jsonl`). The destination secret key is AES-256-GCM encrypted at the application layer (`packages/shared/src/encryption.ts`) before it reaches Postgres. CRUD routes are in `spec/scheduled-destinations-crud-v1.md`; scheduling is in `spec/scheduler-v1.md`. Each run records `last_run_status`, `last_run_row_count` (traces exported, including traces whose scores alone were re-sent), and `last_run_error`.
 
+## Private addresses
+
+`destinationEndpoint` is customer-supplied. The deployment setting `ALLOW_PRIVATE_IMPORT_EXPORT_DESTINATIONS` (unset, empty or `true` allows; `false` refuses; anything else stops the API and the worker at startup) decides whether it may be a private or reserved address, in the ranges `spec/webhooks-v1.md` lists under "SSRF guard".
+
+- **`true` (the default).** A self-hosted install can export to its own MinIO or another S3-compatible service on its network. The S3 client connects with the AWS SDK's own agents, as before the setting existed.
+- **`false` (managed instances).** Each run first resolves the endpoint and fails if any address is refused, or if it does not resolve (`assertPublicHttpDestination`), so a run with nothing to send still reports it. The S3 client then connects through `createGuardedAgents` (`apps/worker/src/lib/ssrf-guard.ts`): each connection resolves the hostname once, refuses the whole answer if any address is refused, and connects to the addresses it checked, so a hostname that rebinds to a private address after the run's check is refused too. An address written in the endpoint is checked before connecting. The agents never use a proxy. A refused run records `last_run_status = 'error'` and `last_run_error` naming the address, keeps both feed positions, and uploads nothing.
+- **Saving.** With the setting `false`, `POST /exports` refuses a `destinationEndpoint` whose host is, or resolves to, a refused address (`spec/scheduled-destinations-crud-v1.md`).
+
+The guard applies only to export destinations. The worker's and the API's own object storage (`S3_ENDPOINT`, usually the bundled MinIO) is configured by the operator and is not checked. An export saved before the setting was turned off keeps its endpoint and fails each run until it is deleted and recreated.
+
 ## Verified end to end
 
-`apps/worker/test/export-runner.test.ts` publishes traces to the feed, runs `runExport` against real ClickHouse, Postgres, and MinIO, downloads the uploaded objects, and reads them with a fresh DuckDB instance. It covers complete trees across the three Parquet tables, a second run sending only newly published traces, a changed trace re-exported as a new version, a batch written after its receive time had passed the previous run, an upload failure leaving the position unchanged, a filter that excludes everything still advancing, and a trace inside its quiet period blocking the run. `apps/worker/test/duckdb-writer.test.ts` maps a JSONL export back through the native ingest mapper and gets the original domain rows, and checks the Parquet column types. `apps/worker/test/settled-trace-feed.test.ts` covers a pending batch, a retention-removed trace, and an unpublished newer snapshot.
+`apps/worker/test/export-runner.test.ts` publishes traces to the feed, runs `runExport` against real ClickHouse, Postgres, and MinIO, downloads the uploaded objects, and reads them with a fresh DuckDB instance. It covers complete trees across the three Parquet tables, a second run sending only newly published traces, a changed trace re-exported as a new version, a batch written after its receive time had passed the previous run, an upload failure leaving the position unchanged, a filter that excludes everything still advancing, and a trace inside its quiet period blocking the run. With private destinations refused, it covers a run aimed at the local MinIO failing with the refusal and keeping its position, and a run whose endpoint rebinds to loopback after the run's check (`apps/worker/test/support/rebinding-dns.ts`) failing with nothing uploaded. `apps/worker/test/import-export-address-guard.test.ts` runs the S3 client against a local server with no other services: through the guarded agents, uploads to `127.0.0.1`, `::1`, an `https` address and a rebinding hostname are refused with no request received; with the default agents the upload reaches the private address. `apps/worker/test/duckdb-writer.test.ts` maps a JSONL export back through the native ingest mapper and gets the original domain rows, and checks the Parquet column types. `apps/worker/test/settled-trace-feed.test.ts` covers a pending batch, a retention-removed trace, and an unpublished newer snapshot.
 
 ## History
 

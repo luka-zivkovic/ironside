@@ -1,6 +1,6 @@
 # Import Source Scheduling v1
 
-Status: implemented. Owner: `packages/db/src/import-sources.ts`, `apps/api/src/routes/import-sources.ts`, `packages/shared/src/management.ts`, `apps/worker/src/scheduler.ts`, `packages/db/migrations/0001_baseline.sql`.
+Status: implemented. Owner: `packages/db/src/import-sources.ts`, `apps/api/src/routes/import-sources.ts`, `apps/api/src/lib/destination-guard.ts`, `packages/shared/src/management.ts`, `apps/worker/src/scheduler.ts`, `packages/db/migrations/0001_baseline.sql`.
 
 ## Purpose
 
@@ -27,7 +27,7 @@ Owner-session routes under `/api/v1/projects/:projectId` (`spec/project-session-
   - `langsmith`: `apiKey` (non-empty), optional `baseUrl` (a URL), `sessionIds` (a non-empty array of non-empty strings).
   - Either may add `pollIntervalSeconds`, an integer from 1 to 2,592,000 (30 days).
 
-  A body missing a field its provider requires returns 400 `{ error: "invalid request", issues }`. Fields the chosen provider does not define are dropped before encryption. `POST` upserts by `(project, provider)`: connecting a provider again (for example to rotate credentials) keeps the same id, replaces the whole credential blob, re-enables the source, and keeps the existing poll interval unless a new one is given. It does not change `next_run_at`.
+  A body missing a field its provider requires returns 400 `{ error: "invalid request", issues }`. When `ALLOW_PRIVATE_IMPORT_EXPORT_DESTINATIONS` is `false`, a `baseUrl` whose host is, or resolves to, a private or reserved address also returns 400, with one issue whose `path` is `["baseUrl"]`, with the same message as an export's endpoint (`spec/scheduled-destinations-crud-v1.md`), and nothing is saved (`apps/api/src/lib/destination-guard.ts`). A host that does not resolve is accepted, and a LangSmith source without a `baseUrl` is not checked. The check is advisory; the worker checks every connection again (`spec/langfuse-importer-v1.md`, "Private addresses"). Fields the chosen provider does not define are dropped before encryption. `POST` upserts by `(project, provider)`: connecting a provider again (for example to rotate credentials) keeps the same id, replaces the whole credential blob, re-enables the source, and keeps the existing poll interval unless a new one is given. It does not change `next_run_at`.
 - `PATCH /import-sources/:id` updates `enabled` and `pollIntervalSeconds` only.
 - `DELETE /import-sources/:id` returns 204. It does not remove the project's `import_checkpoints` row, so connecting the same provider again resumes from the saved checkpoint.
 
@@ -42,7 +42,7 @@ Each import tick:
 1. Ensures every project has an import retention cutoff (`seedEvaluatorImportRetentionCutoffs`). If that fails, the tick stops and no import runs, because an import without a cutoff could bring back traces retention removed.
 2. Runs `recoverAbandonedEvaluatorImports`, which completes staged snapshots whose run is no longer live, for up to 25 project/provider pairs. It needs no provider credentials, so a disabled or deleted source cannot leave a snapshot stuck.
 3. Claims up to 25 due sources with `claimDueImportSources`: enabled, `next_run_at <= now()`, oldest first, `FOR UPDATE SKIP LOCKED`. The claim sets `next_run_at` to now plus the poll interval, so concurrent ticks or worker replicas never claim the same row, and a slow or failed run does not change the cadence.
-4. For each claimed source in turn, decrypts and parses the credentials, checks that the blob's `provider` equals the row's `provider` column, and calls `runLangfuseImport` or `runLangsmithImport`, chosen by the column, with the importers' default page size and page cap.
+4. For each claimed source in turn, decrypts and parses the credentials, checks that the blob's `provider` equals the row's `provider` column, and calls `runLangfuseImport` or `runLangsmithImport`, chosen by the column, with the importers' default page size and page cap. With `ALLOW_PRIVATE_IMPORT_EXPORT_DESTINATIONS=false` the client fetches through `publicFetch`, which refuses private and reserved addresses at each connection.
 
 A run imports at most 20 pages of 50 traces. A larger history continues on the next scheduled run, one poll interval later.
 
@@ -57,7 +57,7 @@ A run imports at most 20 pages of 50 traces. A larger history continues on the n
 ## Verified
 
 - `packages/db/test/import-sources.test.ts` covers upsert defaults, reconnecting the same provider replacing the row rather than adding one, re-enabling a disabled source, a custom poll interval, a claim advancing `next_run_at`, a disabled source never being claimed, concurrent claims never taking the same row, and project-scoped delete. Each test creates its own project, since two tests sharing a project and provider would collapse onto one upserted row.
-- `apps/api/test/import-sources.test.ts` covers the 401 without an owner session, connecting LangFuse and LangSmith sources, credentials absent from responses (checked by key and by searching the serialized body for the secret) and decrypting to what was sent, a 400 for a LangFuse body carrying LangSmith fields instead of its own, reconnect keeping the same id, and patch and delete including cross-project 404s.
+- `apps/api/test/import-sources.test.ts` covers the 401 without an owner session, connecting LangFuse and LangSmith sources, credentials absent from responses (checked by key and by searching the serialized body for the secret) and decrypting to what was sent, a 400 for a LangFuse body carrying LangSmith fields instead of its own, reconnect keeping the same id, and patch and delete including cross-project 404s. With the setting unset, it covers a `baseUrl` at `localhost` and at a private address being saved. With the setting `false`, it covers a `baseUrl` at `169.254.169.254`, a private address and `localhost` returning 400 for both providers with nothing saved and a message that names no address, and a public address, an unresolvable host and LangSmith's default being accepted. `apps/api/test/config.test.ts` covers how the API reads the setting.
 - `apps/worker/test/scheduler.test.ts` covers a claimed LangFuse source being decrypted and passed to the real `runLangfuseImport` (shown by the `error` row it writes in `import_checkpoints` after failing against a closed local port), a provider mismatch being reported without running either importer, and one project's undecryptable source not blocking another project's import in the same tick.
 
 ## History

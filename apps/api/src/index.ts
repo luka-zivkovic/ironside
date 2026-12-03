@@ -35,7 +35,8 @@ const app = createApp({
   defaultRateLimitPerMinute: config.defaultRateLimitPerMinute,
   defaultTraceQuietPeriodSeconds: config.defaultTraceQuietPeriodSeconds,
   metricsToken: config.metricsToken,
-  rubristUrl: config.rubristUrl
+  rubristUrl: config.rubristUrl,
+  allowPrivateImportExportDestinations: config.allowPrivateImportExportDestinations
 });
 
 serve({ fetch: app.fetch, port: config.port }, (info) => {

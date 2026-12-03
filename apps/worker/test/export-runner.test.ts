@@ -18,10 +18,20 @@ import type { Observation, Trace } from "@ironside/shared";
 import { createObjectStorage } from "@ironside/storage";
 import { Pool } from "pg";
 import { ulid } from "ulid";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { loadConfig } from "../src/config.js";
 import { runExport } from "../src/exporters/export-runner.js";
 import { insertPublishedScores, insertPublishedTrace } from "./support/published-traces.js";
+import { REBINDING_HOST } from "./support/rebinding-dns.js";
+
+// REBINDING_HOST passes the run's check as a public address and resolves to
+// loopback for the connection (DNS rebinding); see support/rebinding-dns.ts.
+vi.mock("node:dns", async (importOriginal) =>
+  (await import("./support/rebinding-dns.js")).withRebindingLookup(await importOriginal())
+);
+vi.mock("node:dns/promises", async (importOriginal) =>
+  (await import("./support/rebinding-dns.js")).withRebindingPromises(await importOriginal())
+);
 
 // End-to-end: traces published to the durable feed -> runExport -> real
 // DuckDB/JSONL files -> real MinIO upload -> downloaded back and read with a
@@ -79,7 +89,7 @@ async function newProject(): Promise<string> {
 
 async function newExportConfig(
   projectId: string,
-  options: { format?: ExportFormat; filter?: ExportFilter; accessKeyId?: string } = {}
+  options: { format?: ExportFormat; filter?: ExportFilter; accessKeyId?: string; endpoint?: string } = {}
 ): Promise<ExportConfig> {
   const created = await createExportConfig(pool, {
     id: `export_${ulid()}`,
@@ -89,7 +99,7 @@ async function newExportConfig(
     filter: options.filter ?? {},
     destinationBucket: BUCKET,
     destinationPrefix: `runs/${projectId}`,
-    destinationEndpoint: config.storage.endpoint,
+    destinationEndpoint: options.endpoint ?? config.storage.endpoint,
     destinationRegion: config.storage.region,
     destinationAccessKeyId: options.accessKeyId ?? config.storage.accessKeyId,
     destinationSecretAccessKeyEncrypted: "unused-in-this-test"
@@ -101,14 +111,16 @@ async function newExportConfig(
   return created;
 }
 
-async function run(exportConfig: ExportConfig, quietPeriodSeconds = 0) {
+async function run(exportConfig: ExportConfig, quietPeriodSeconds = 0, allowPrivateDestinations = true) {
   const current = (await getExportConfig(pool, exportConfig.projectId, exportConfig.id))!;
   return runExport({
     pool,
     clickhouse,
     config: current,
     destinationSecretAccessKey: config.storage.secretAccessKey,
-    traceQuietPeriodSeconds: quietPeriodSeconds
+    traceQuietPeriodSeconds: quietPeriodSeconds,
+    // The test bucket is the local MinIO, a private address.
+    allowPrivateDestinations
   });
 }
 
@@ -368,6 +380,41 @@ describe("runExport", () => {
 
     const recorded = await getExportConfig(pool, projectId, failing.id);
     expect(recorded).toMatchObject({ lastRunStatus: "error", feedCursor: null });
+  });
+
+  it("with private destinations refused, fails a run aimed at a private address, keeping its feed position", async () => {
+    const projectId = await newProject();
+    await insertPublishedTrace({ pool, clickhouse }, { trace: trace(projectId, `trace_${ulid()}`) });
+    const exportConfig = await newExportConfig(projectId);
+
+    await expect(run(exportConfig, 0, false)).rejects.toThrow(/non-public address/);
+
+    expect(await getExportConfig(pool, projectId, exportConfig.id)).toMatchObject({
+      lastRunStatus: "error",
+      lastRunError: expect.stringMatching(/non-public address/),
+      feedCursor: null
+    });
+  });
+
+  it("with private destinations refused, fails a run whose endpoint rebinds to a private address after the run's check, uploading nothing", async () => {
+    const projectId = await newProject();
+    const traceId = `trace_${ulid()}`;
+    await insertPublishedTrace({ pool, clickhouse }, { trace: trace(projectId, traceId) });
+    // The local MinIO's port, under a hostname that resolves to loopback only when connecting.
+    const exportConfig = await newExportConfig(projectId, {
+      format: "jsonl",
+      endpoint: `http://${REBINDING_HOST}:${new URL(config.storage.endpoint).port}`
+    });
+
+    await expect(run(exportConfig, 0, false)).rejects.toThrow(/non-public address: 127\.0\.0\.1/);
+
+    expect(await getExportConfig(pool, projectId, exportConfig.id)).toMatchObject({
+      lastRunStatus: "error",
+      feedCursor: null
+    });
+    const uploaded: string[] = [];
+    for await (const key of destination.list(`runs/${projectId}/`)) uploaded.push(key);
+    expect(uploaded).toEqual([]);
   });
 
   it("advances past traces its filter does not match, without writing a file", async () => {

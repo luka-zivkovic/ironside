@@ -11,3 +11,4 @@ export * from "./encryption.js";
 export * from "./finalization.js";
 export * from "./environment.js";
 export * from "./evaluator.js";
+export * from "./address-guard.js";

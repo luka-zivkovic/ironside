@@ -1,6 +1,6 @@
 # Scheduled Destinations CRUD v1
 
-Status: implemented. Owner: `apps/api/src/routes/{exports,forwards,webhooks}.ts`, `apps/api/src/lib/exact-optional.ts`, `packages/db/src/{export-configs,otlp-forward-rules,webhooks}.ts`, `packages/shared/src/management.ts` (wire schemas).
+Status: implemented. Owner: `apps/api/src/routes/{exports,forwards,webhooks}.ts`, `apps/api/src/lib/exact-optional.ts`, `apps/api/src/lib/destination-guard.ts`, `packages/db/src/{export-configs,otlp-forward-rules,webhooks}.ts`, `packages/shared/src/management.ts` (wire schemas).
 
 ## Purpose
 
@@ -34,7 +34,7 @@ Every create request takes `name` (1–200 characters), an optional `filter` and
 - OTLP forwards take `destinationUrl` (a URL) and an optional `destinationAuthHeader`.
 - Webhooks take `destinationUrl` (a URL).
 
-A new destination is enabled, due on the next scheduler tick (`next_run_at` defaults to `now()`), and starts at the beginning of the trace feed. The API validates a destination URL only as a URL; for OTLP forwards and webhooks the worker applies the SSRF guard before each run and at each connection (`apps/worker/src/lib/ssrf-guard.ts`). An export's `destinationEndpoint` is not guarded, because it commonly points at S3-compatible storage on a private network, such as the bundled MinIO.
+A new destination is enabled, due on the next scheduler tick (`next_run_at` defaults to `now()`), and starts at the beginning of the trace feed. The API validates a forward or webhook URL only as a URL; the worker applies the SSRF guard to them before each run and at each connection (`apps/worker/src/lib/ssrf-guard.ts`). An export's `destinationEndpoint` is checked when `ALLOW_PRIVATE_IMPORT_EXPORT_DESTINATIONS` is `false`: a host that is, or resolves to, a private or reserved address returns `400` `{ "error": "invalid request", "issues": [{ "code": "custom", "path": ["destinationEndpoint"], "message": "destination URL resolves to a non-public address; this instance does not allow private or reserved addresses" }] }` and nothing is saved. The message does not name the address, so saving cannot be used to look up what an internal hostname resolves to (`apps/api/src/lib/destination-guard.ts`). A host that does not resolve, or an endpoint that is not an http(s) URL, is accepted. The check is advisory: a hostname can resolve differently later, so the worker checks every connection again (`spec/scheduled-export-v1.md`, "Private addresses"). With the setting `true`, the default, an endpoint is not checked, because it commonly points at S3-compatible storage on a private network, such as the bundled MinIO.
 
 ## Secrets are write-only
 
@@ -60,7 +60,7 @@ Timestamps are ISO 8601 strings. `lastRunStatus` is `success`, `error` or `null`
 
 ## Verified
 
-`apps/api/test/scheduled-destinations.test.ts` runs the API against real Postgres with an owner session. It covers a create, list, patch and delete round trip for each resource; the export secret and forward auth header absent from responses, checked both by key and by searching the serialized body; the stored auth header decrypting to the submitted value; `hasDestinationAuthHeader: false` for a rule without one; no signing secret in webhook responses; `401` without an owner session; `400` for an invalid create, a non-URL `destinationUrl` and `enabled: null`; `404` for an unknown webhook id; another project's destination missing from the list and returning `404` on patch and delete; and the `pollIntervalSeconds` override.
+`apps/api/test/scheduled-destinations.test.ts` runs the API against real Postgres with an owner session. It covers a create, list, patch and delete round trip for each resource; the export secret and forward auth header absent from responses, checked both by key and by searching the serialized body; the stored auth header decrypting to the submitted value; `hasDestinationAuthHeader: false` for a rule without one; no signing secret in webhook responses; `401` without an owner session; `400` for an invalid create, a non-URL `destinationUrl` and `enabled: null`; `404` for an unknown webhook id; another project's destination missing from the list and returning `404` on patch and delete; and the `pollIntervalSeconds` override. With the setting unset, it covers export endpoints at `localhost`, a private address and `::1` being saved. With the setting `false`, it covers export endpoints at `169.254.169.254`, a private address, `::1` and `localhost` returning `400` with nothing saved and a message that names no address, and a public address and an unresolvable host being accepted.
 
 ## History
 

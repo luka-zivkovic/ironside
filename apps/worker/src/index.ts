@@ -150,6 +150,7 @@ const scheduler = startScheduler({
   clickhouse,
   defaultRetentionDays: config.defaultRetentionDays,
   defaultTraceQuietPeriodSeconds: config.defaultTraceQuietPeriodSeconds,
+  allowPrivateImportExportDestinations: config.allowPrivateImportExportDestinations,
   tickIntervalMs: config.schedulerTickIntervalMs,
   retentionIntervalMs: config.retentionIntervalMs,
   onRunOutcome: (subsystem, outcome) => metrics.schedulerRuns.inc({ subsystem, outcome }),

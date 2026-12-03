@@ -13,6 +13,7 @@ import {
 import { traceSettledBefore, type Score } from "@ironside/shared";
 import { createObjectStorage } from "@ironside/storage";
 import type { Pool } from "pg";
+import { assertPublicHttpDestination, createGuardedAgents } from "../lib/ssrf-guard.js";
 import { scoreFromStoredRow } from "../lib/stored-rows.js";
 import { ExportStaging } from "./duckdb-writer.js";
 import { loadExportedTraces, type ExportedTrace } from "./exported-traces.js";
@@ -34,6 +35,13 @@ export interface RunExportOptions {
   destinationSecretAccessKey: string;
   /** Project-effective quiet period used to exclude in-flight traces. */
   traceQuietPeriodSeconds: number;
+  /**
+   * Whether the destination endpoint may be a private or reserved address:
+   * ALLOW_PRIVATE_IMPORT_EXPORT_DESTINATIONS, which the scheduler passes on.
+   * When false the run checks the endpoint first, and the upload connects
+   * only to public addresses, checked at each connection.
+   */
+  allowPrivateDestinations?: boolean;
 }
 
 export interface ExportRunResult {
@@ -64,6 +72,8 @@ export async function runExport(options: RunExportOptions): Promise<ExportRunRes
   const staging = await ExportStaging.create(config.format);
 
   try {
+    // Fails a run aimed at a private address even when it has nothing to send.
+    if (!options.allowPrivateDestinations) await assertPublicHttpDestination(config.destinationEndpoint);
     const traces = await exportTracePass(options, staging);
     const scores = await exportScorePass(options, staging);
     const exported = traces.exported + scores.exported;
@@ -80,13 +90,17 @@ export async function runExport(options: RunExportOptions): Promise<ExportRunRes
 
     const runName = `export-${new Date().toISOString().replace(/[:.]/g, "-")}`;
     const files = await staging.finish(runName);
-    const destination = createObjectStorage({
-      endpoint: config.destinationEndpoint,
-      region: config.destinationRegion,
-      accessKeyId: config.destinationAccessKeyId,
-      secretAccessKey: options.destinationSecretAccessKey,
-      bucket: config.destinationBucket
-    });
+    // The guarded agents check the address again at each connection, so DNS rebinding after the check is refused too.
+    const destination = createObjectStorage(
+      {
+        endpoint: config.destinationEndpoint,
+        region: config.destinationRegion,
+        accessKeyId: config.destinationAccessKeyId,
+        secretAccessKey: options.destinationSecretAccessKey,
+        bucket: config.destinationBucket
+      },
+      options.allowPrivateDestinations ? undefined : createGuardedAgents()
+    );
     const prefix =
       config.destinationPrefix && !config.destinationPrefix.endsWith("/")
         ? `${config.destinationPrefix}/`

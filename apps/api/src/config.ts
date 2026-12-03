@@ -1,5 +1,5 @@
 import type { StorageConfig } from "@ironside/storage";
-import { DEFAULT_TRACE_QUIET_PERIOD_SECONDS } from "@ironside/shared";
+import { allowPrivateImportExportDestinations, DEFAULT_TRACE_QUIET_PERIOD_SECONDS } from "@ironside/shared";
 
 export interface Config {
   port: number;
@@ -34,6 +34,8 @@ export interface Config {
   metricsToken: string | null;
   /** Optional Rubrist web base URL; when set, the trace viewer links each trace to Rubrist. */
   rubristUrl: string | null;
+  /** ALLOW_PRIVATE_IMPORT_EXPORT_DESTINATIONS: false refuses import and export URLs at private addresses when saved (default true). */
+  allowPrivateImportExportDestinations: boolean;
 }
 
 function positiveInteger(value: string | undefined, fallback: number, name: string): number {
@@ -142,6 +144,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       env.DEFAULT_TRACE_QUIET_PERIOD_SECONDS ?? DEFAULT_TRACE_QUIET_PERIOD_SECONDS
     ),
     metricsToken: env.METRICS_TOKEN ?? null,
-    rubristUrl: optionalRubristUrl(env.IRONSIDE_RUBRIST_URL)
+    rubristUrl: optionalRubristUrl(env.IRONSIDE_RUBRIST_URL),
+    allowPrivateImportExportDestinations: allowPrivateImportExportDestinations(
+      env.ALLOW_PRIVATE_IMPORT_EXPORT_DESTINATIONS
+    )
   };
 }

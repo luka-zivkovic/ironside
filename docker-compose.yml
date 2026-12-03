@@ -125,6 +125,10 @@ services:
       # Optional Rubrist web base URL; set to show "Open in Rubrist" on each
       # trace. Unset = no link. Read by the web app at runtime.
       IRONSIDE_RUBRIST_URL: ${IRONSIDE_RUBRIST_URL:-}
+      # Set to false to refuse import base URLs and S3 export endpoints at
+      # private or reserved addresses. Must match the worker's value. See
+      # docs/self-hosting.md.
+      ALLOW_PRIVATE_IMPORT_EXPORT_DESTINATIONS: ${ALLOW_PRIVATE_IMPORT_EXPORT_DESTINATIONS:-true}
     ports:
       - "${IRONSIDE_BIND_ADDRESS:-127.0.0.1}:8788:8788"
     depends_on:
@@ -174,6 +178,9 @@ services:
       # Must match the api's value — the worker decrypts what the api
       # encrypted. See docs/self-hosting.md.
       IRONSIDE_ENCRYPTION_SECRET: ${IRONSIDE_ENCRYPTION_SECRET:-}
+      # Must match the api's value. False refuses imports and exports at
+      # private or reserved addresses. See docs/self-hosting.md.
+      ALLOW_PRIVATE_IMPORT_EXPORT_DESTINATIONS: ${ALLOW_PRIVATE_IMPORT_EXPORT_DESTINATIONS:-true}
     depends_on:
       postgres:
         condition: service_healthy

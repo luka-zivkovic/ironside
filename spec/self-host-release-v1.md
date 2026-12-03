@@ -14,7 +14,7 @@ Run the whole of Ironside with Docker Compose, without a Node toolchain on the h
 | `deploy/self-host/compose.yaml` | Generic single-host server install | Published, exact version |
 | `deploy/coolify.yaml` | Coolify service template (runbook: `docs/coolify.md`) | Published, exact version |
 
-Each runs four infrastructure services (Postgres, ClickHouse, Redis, MinIO) and three application services (`api`, `worker`, `web`). The application services are stateless; all state is in the infrastructure services. Services reach each other on the Compose network by service name and container port (`postgres:5432`, `clickhouse:8123`, `redis:6379`, `minio:9000`, `api:8788`).
+Each runs four infrastructure services (Postgres, ClickHouse, Redis, MinIO) and three application services (`api`, `worker`, `web`). All three pass `ALLOW_PRIVATE_IMPORT_EXPORT_DESTINATIONS` (default `true`) to both `api` and `worker`, which must agree on it; managed instances set it to `false` (`spec/scheduled-export-v1.md` and `spec/langfuse-importer-v1.md`, "Private addresses"). None of the files uses `env_file`, so Compose gives a container only the variables its file names, and a new setting must be listed in all three. The application services are stateless; all state is in the infrastructure services. Services reach each other on the Compose network by service name and container port (`postgres:5432`, `clickhouse:8123`, `redis:6379`, `minio:9000`, `api:8788`).
 
 ## Images
 
@@ -59,6 +59,7 @@ First run: once the containers are healthy, `docker compose exec api node apps/a
 - Only `web` publishes a port: `${IRONSIDE_BIND_ADDRESS:-127.0.0.1}:${IRONSIDE_PORT:-8080}`. `api` gets `WEB_ORIGINS` from `IRONSIDE_PUBLIC_URL` (default `http://localhost:8080`), `AUTH_INSECURE_COOKIES` from `IRONSIDE_AUTH_INSECURE_COOKIES` (default `true`; set `false` behind TLS), and `AUTH_TRUST_PROXY=true` because the bundled nginx is its only ingress.
 - Redis requires a password and uses append-only persistence. All four stores persist in named volumes. Services restart `unless-stopped`; `api` and `worker` run with an init process; `web` waits for a healthy `api`, and `api`/`worker` wait for healthy infrastructure. The worker health check authenticates to its metrics listener with the metrics token.
 - The worker reads `IRONSIDE_RAW_RETENTION_ENABLED`, falling back to `RAW_RETENTION_EXECUTION_ENABLED`, default `true`.
+- `api` and `worker` read `IRONSIDE_ALLOW_PRIVATE_IMPORT_EXPORT_DESTINATIONS`, falling back to `ALLOW_PRIVATE_IMPORT_EXPORT_DESTINATIONS`, default `true`. An empty value counts as unset at both levels.
 - `compose.yaml.sha256` holds the bundle's SHA-256, checked by the release workflow. The bundle is release-owned; operator additions go in `compose.override.yaml`. The separate `trustctl` CLI installs and updates this bundle; it is not an Ironside runtime component (`docs/self-hosting.md`).
 
 `deploy/coolify.yaml` runs the same published images with Coolify-generated secrets and `AUTH_INSECURE_COOKIES=false`. Coolify and trustctl installations are independent: Coolify does not adopt a trustctl installation, and trustctl does not update a Coolify service.
@@ -80,7 +81,7 @@ MIT (`LICENSE.md`). `packages/sdk/LICENSE.md` carries the same text so the npm p
 
 ## Verified
 
-`packages/storage/test/index.test.ts` covers `ensureBucket` creating a bucket and re-running as a no-op, a second client instance finding the bucket another created, and five concurrent calls against a new bucket. `packages/db/test/migrate-upgrade.test.ts` covers an in-place upgrade from a 0.3.0 database, concurrent starts applying an upgrade once, and refusing to start on an unknown or edited migration; the `migration-files.test.ts` files in `packages/db/test` and `packages/clickhouse/test` pin released checksums, numbering, and repeat-safe ClickHouse statements. The release workflow's `smoke-release` job boots each release's published images from the bundle.
+`apps/worker/test/private-destinations-config.test.ts` checks that all three Compose files pass `ALLOW_PRIVATE_IMPORT_EXPORT_DESTINATIONS` to `api` and `worker`, that no service overrides the shared value, and that the bundle reads `IRONSIDE_ALLOW_PRIVATE_IMPORT_EXPORT_DESTINATIONS` first, as `apps/worker/test/raw-retention-execution-config.test.ts` does for raw retention. `packages/storage/test/index.test.ts` covers `ensureBucket` creating a bucket and re-running as a no-op, a second client instance finding the bucket another created, and five concurrent calls against a new bucket. `packages/db/test/migrate-upgrade.test.ts` covers an in-place upgrade from a 0.3.0 database, concurrent starts applying an upgrade once, and refusing to start on an unknown or edited migration; the `migration-files.test.ts` files in `packages/db/test` and `packages/clickhouse/test` pin released checksums, numbering, and repeat-safe ClickHouse statements. The release workflow's `smoke-release` job boots each release's published images from the bundle.
 
 ## History
 

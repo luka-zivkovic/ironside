@@ -56,6 +56,12 @@ export interface AppDeps extends HealthDeps {
   metricsToken?: string | null;
   /** Optional Rubrist web base URL surfaced to the owner viewer; null/undefined hides the link. */
   rubristUrl?: string | null;
+  /**
+   * ALLOW_PRIVATE_IMPORT_EXPORT_DESTINATIONS: false refuses an import source
+   * or export saved with a private or reserved address. Defaults to true, as
+   * the setting does.
+   */
+  allowPrivateImportExportDestinations?: boolean;
   /** Per-project limit for the raw-events lookup (requests/minute). Defaults to RAW_EVENTS_RATE_LIMIT_PER_MINUTE. */
   rawEventsRateLimitPerMinute?: number;
 }
@@ -194,10 +200,19 @@ export function createApp(deps: AppDeps): Hono<AuthEnv> {
   ownerProject.route("/", tracesRoutes({ clickhouse: deps.clickhouse }));
   ownerProject.route("/", credentialsRoutes({ pool: deps.pgPool, redis: deps.redis }));
   ownerProject.route("/", environmentsRoutes({ pool: deps.pgPool }));
-  ownerProject.route("/", exportsRoutes({ pool: deps.pgPool }));
+  ownerProject.route(
+    "/",
+    exportsRoutes({ pool: deps.pgPool, allowPrivateDestinations: deps.allowPrivateImportExportDestinations ?? true })
+  );
   ownerProject.route("/", forwardsRoutes({ pool: deps.pgPool }));
   ownerProject.route("/", webhookRulesRoutes({ pool: deps.pgPool }));
-  ownerProject.route("/", importSourcesRoutes({ pool: deps.pgPool }));
+  ownerProject.route(
+    "/",
+    importSourcesRoutes({
+      pool: deps.pgPool,
+      allowPrivateDestinations: deps.allowPrivateImportExportDestinations ?? true
+    })
+  );
   ownerProject.route("/", ingestFailuresRoutes({ pool: deps.pgPool }));
   ownerProject.route("/", mediaReadRoutes({ pool: deps.pgPool, storage: deps.storage }));
   ownerProject.use(

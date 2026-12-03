@@ -84,6 +84,16 @@ apply when they start. Verify health and the primary ingest/read paths.
 Updating from 0.4.0 to 0.4.1 changes only `IRONSIDE_VERSION`: 0.4.1 has no new
 migrations and the same `deploy/coolify.yaml`.
 
+The release after 0.4.1 adds `ALLOW_PRIVATE_IMPORT_EXPORT_DESTINATIONS`, which
+managed instances set to `false` so imports and exports cannot reach private
+addresses. Only that release's `deploy/coolify.yaml` passes it to `api` and
+`worker`. A Service saved from an older file does not name it, so they can
+keep the default `true` whatever the Service's environment says. To turn it
+off, use the release tag's `deploy/coolify.yaml` as the Service's Compose file,
+keep the environment variables, and set
+`ALLOW_PRIVATE_IMPORT_EXPORT_DESTINATIONS=false`. Its release note must list
+this step.
+
 Updating to 0.4.0 also needs the `deploy/coolify.yaml` from the `v0.4.0` tag as
 the Service's Compose file. The 0.3.x file pins raw retention off; the 0.4.0 file
 turns it on unless the Service's environment sets
