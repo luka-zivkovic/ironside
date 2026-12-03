@@ -29,6 +29,8 @@ const HEALTH_CHECKED = ["web", "api", "worker"];
 const HEALTHY = "running:healthy";
 const POLL_MS = 5000;
 const OWNER_SETUP = "node apps/api/dist/src/scripts/owner-setup.js";
+const MIN_MEMORY_BYTES = 6 * 1024 ** 2;
+const MIN_CPUS = 0.01;
 
 const USAGE = `Usage: node deploy/coolify-provision.ts --slug <slug> --domain <domain> --version <X.Y.Z>
          [--set IRONSIDE_<CONTAINER>_<MEMORY|CPU>_LIMIT=<value>]... [--timeout-minutes <n>] [--dry-run]
@@ -118,12 +120,13 @@ function parseInputs(argv: string[], limitDefaults: Map<string, string>): Inputs
     if (!limitDefaults.has(key)) {
       throw new UsageError(`--set ${key}: not a limit in deploy/coolify.yaml; known: ${[...limitDefaults.keys()].join(", ")}`);
     }
-    // Docker reads a limit of zero as no limit at all.
+    // Docker rounds a limit down to whole bytes and nano-CPUs, reads zero as no
+    // limit, and refuses to start a container with less than 6m or 0.01 CPUs.
     const memory = key.endsWith("_MEMORY_LIMIT");
-    const valid = (memory ? /^\d+(?:\.\d+)?(?:b|k|m|g|kb|mb|gb)$/i : /^\d+(?:\.\d+)?$/).test(value) && Number.parseFloat(value) > 0;
+    const valid = memory ? memoryBytes(value) >= MIN_MEMORY_BYTES : /^\d+(?:\.\d+)?$/.test(value) && Number(value) >= MIN_CPUS;
     if (!valid) {
       throw new UsageError(
-        `--set ${key}: ${memory ? "memory takes a size above zero such as 768m or 4g" : "CPU takes a number of CPUs above zero such as 0.5 or 2"}`
+        `--set ${key}: ${memory ? "memory takes a size of at least 6m such as 768m or 4g" : "CPU takes at least 0.01 CPUs such as 0.5 or 2"}`
       );
     }
     overrides.set(key, value);
@@ -429,6 +432,13 @@ function compareVersions(a: readonly number[], b: readonly number[]): number {
     if (difference !== 0) return difference;
   }
   return 0;
+}
+
+// Docker Compose reads sizes in powers of 1024; anything else is NaN.
+function memoryBytes(value: string): number {
+  const match = /^(\d+(?:\.\d+)?)(b|k|m|g|kb|mb|gb)$/i.exec(value);
+  if (match === null) return Number.NaN;
+  return Number(match[1]) * 1024 ** "bkmg".indexOf((match[2] ?? "").charAt(0).toLowerCase());
 }
 
 function splitOnce(text: string, separator: string): [string, string] {

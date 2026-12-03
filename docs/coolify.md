@@ -87,8 +87,9 @@ For the slug `acme`, the script:
 3. sets `IRONSIDE_VERSION`, `ALLOW_PRIVATE_IMPORT_EXPORT_DESTINATIONS=false`
    and all 14 [resource limits](#resource-limits), at their defaults unless
    `--set` overrides one, such as `--set IRONSIDE_CLICKHOUSE_MEMORY_LIMIT=4g`.
-   It also saves `IRONSIDE_PROVISION_COMPOSE_SHA256`, the hash of the Compose
-   file it sent.
+   It refuses less than `6m` of memory or `0.01` CPUs, which Docker would
+   read as no limit or refuse to start. It also saves
+   `IRONSIDE_PROVISION_COMPOSE_SHA256`, the hash of the Compose file it sent.
 4. deploys the Service and waits until Coolify reports `web`, `api` and
    `worker` healthy, for up to 15 minutes (`--timeout-minutes`).
 5. runs owner setup in the `api` container over `ssh $COOLIFY_SSH` and prints

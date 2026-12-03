@@ -370,10 +370,17 @@ describe("deploy/coolify-provision.ts", () => {
     const first = await provision(BASE_ARGS);
     expect(first.code).toBe(1);
     expect(first.stderr).toContain("ironside-acme (svc1abc) has no value for SERVICE_PASSWORD_REDIS");
+    expect(changes().map(({ method, path }) => `${method} ${path}`)).toEqual([
+      "POST /api/v1/services",
+      "PATCH /api/v1/services/svc1abc/envs/bulk"
+    ]);
+    expect(await sshCalls()).toEqual([]);
     coolify.requests.length = 0;
 
     // The first run saved the settings and the marker, so the rerun finds a
-    // configured Service and must check the secrets again.
+    // configured Service and must check the secrets again. Its containers are
+    // stopped, so the rerun would deploy it if the check came later.
+    for (const app of coolify.apps.get("svc1abc") ?? []) app.status = "exited";
     const second = await provision(BASE_ARGS);
     expect(second.code).toBe(1);
     expect(second.stderr).toContain("ironside-acme (svc1abc) has no value for SERVICE_PASSWORD_REDIS");
@@ -460,9 +467,12 @@ describe("deploy/coolify-provision.ts", () => {
       [["--slug", "Acme", "--domain", "acme.example.com", "--version", "0.5.0"], {}, "--slug must be"],
       [["--slug", "acme", "--domain", "https://acme.example.com", "--version", "0.5.0"], {}, "--domain must be"],
       [[...BASE_ARGS, "--set", "IRONSIDE_SIDECAR_MEMORY_LIMIT=1g"], {}, "not a limit in deploy/coolify.yaml"],
-      [[...BASE_ARGS, "--set", "IRONSIDE_API_MEMORY_LIMIT=lots"], {}, "memory takes a size above zero such as 768m"],
-      [[...BASE_ARGS, "--set", "IRONSIDE_CLICKHOUSE_MEMORY_LIMIT=0g"], {}, "memory takes a size above zero such as 768m"],
-      [[...BASE_ARGS, "--set", "IRONSIDE_API_CPU_LIMIT=0"], {}, "CPU takes a number of CPUs above zero"],
+      [[...BASE_ARGS, "--set", "IRONSIDE_API_MEMORY_LIMIT=lots"], {}, "memory takes a size of at least 6m such as 768m"],
+      [[...BASE_ARGS, "--set", "IRONSIDE_CLICKHOUSE_MEMORY_LIMIT=0g"], {}, "memory takes a size of at least 6m"],
+      [[...BASE_ARGS, "--set", "IRONSIDE_API_MEMORY_LIMIT=0.5b"], {}, "memory takes a size of at least 6m"],
+      [[...BASE_ARGS, "--set", "IRONSIDE_API_MEMORY_LIMIT=5.9m"], {}, "memory takes a size of at least 6m"],
+      [[...BASE_ARGS, "--set", "IRONSIDE_API_CPU_LIMIT=0"], {}, "CPU takes at least 0.01 CPUs"],
+      [[...BASE_ARGS, "--set", "IRONSIDE_API_CPU_LIMIT=0.001"], {}, "CPU takes at least 0.01 CPUs"],
       [BASE_ARGS, { COOLIFY_TOKEN: "" }, "COOLIFY_TOKEN is not set"],
       [BASE_ARGS, { COOLIFY_URL: "http://coolify.example.com" }, "COOLIFY_URL must use https"]
     ];
