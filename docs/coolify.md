@@ -658,10 +658,18 @@ webhooks or forwards they added, or be a dump they wrote themselves, which
 name proves nothing, because the server's key can write any name. The write
 time the provider stores with each file does.
 
-1. Delete the server's key at the provider at once. Do not use the server
+1. Delete the server's key at the provider at once. Snapshot the server's
+   disk at its provider, then cut the server off the network from the
+   provider's side, with a provider firewall that drops all traffic or by
+   powering it off. A firewall inside the server is not enough: the
+   attacker controls it. Until then, a client that still resolves the
+   domain to the old address can reach a proxy that holds the domain's
+   key, and SDKs do not check whether a certificate was revoked. Its
+   instances stay down until they are recovered. Do not use the server
    again until it is rebuilt.
 2. Find the earliest time the server may have been broken into, from its
-   logs and from the write times of the versions the weekly check listed
+   logs in the snapshot and from the write times of the versions the weekly
+   check listed
    (`mc ls --versions offsite/ironside-backups/<key>` prints them). It is no
    later than the first overwrite. When unsure, take an earlier time: an
    older copy loses more data, but a newer one may carry the break-in.
@@ -692,8 +700,11 @@ time the provider stores with each file does.
      could read: keep the one Coolify generates, and record it instead.
    - Step 3: run `ironside-restore "$NEW" <copy> "$AT"`, so every file is read
      as it was at `AT`. A copy written after `AT` has no file then, and the
-     restore stops before it drops anything. If it fails at `RESTORE`, run
-     it again with the next older copy.
+     restore stops before it drops anything. If `RESTORE` fails because a
+     file of the backup is missing or damaged, as when the copy was still
+     uploading at `AT`, run it again with the next older copy. After any
+     other error, such as a full disk, fix the cause and run it again with
+     the same copy.
    - Step 4: instead of turning off the scheduled rules, revoke every owner
      session and machine credential in the copy, and lock the owner
      password, before `api` starts. Their tokens and the password are
@@ -722,19 +733,45 @@ time the provider stores with each file does.
    nothing: the next backup mirrors the restored raw log over it.
 6. Replace everything the attacker could read on the server, or capture
    there, where Coolify's proxy decrypted every request. Start with the
-   certificates, because the rest reaches the customer through them:
+   certificates, because the rest reaches the customer through them. Send
+   the customer nothing below until the domain resolves only to the new
+   server from several public resolvers, such as
+   `dig +short <domain> @1.1.1.1`, `@8.8.8.8` and `@9.9.9.9`, and the old
+   record's TTL has passed since you changed it:
    - The domain's TLS certificates. The old server's proxy held their keys,
      and while the domain pointed at it the attacker could have more
      issued. Search the domain on `crt.sh` and revoke every unexpired
      certificate issued before you pointed the domain at the new server,
-     with reason `keyCompromise`. From your own machine, prove control of
-     the domain with
+     from your own machine with `certbot`. The new server's proxy has its
+     own ACME account and issues a certificate with a new key: never copy
+     the old server's `/data/coolify/proxy/` to it.
+
+     First revoke the certificate the old proxy last held, signed with its
+     own key, so that Let's Encrypt records `keyCompromise` and refuses the
+     key from then on. Coolify's Traefik proxy keeps both in
+     `/data/coolify/proxy/acme.json`. Copy that file from the snapshot of
+     step 1 to your machine, run these commands, and then delete `acme.json`,
+     `old.pem` and `old.key`:
+
+     ```sh
+     jq -r '.[].Certificates[]? | select(.domain.main == "<domain>") | .certificate' acme.json | base64 -d | openssl x509 > old.pem
+     jq -r '.[].Certificates[]? | select(.domain.main == "<domain>") | .key' acme.json | base64 -d > old.key
+     certbot revoke --cert-path old.pem --key-path old.key --reason keyCompromise
+     ```
+
+     Then revoke every other one, whose key you do not hold, by proving
+     control of the domain. `openssl x509 -noout -serial -in old.pem` prints
+     the serial of the one already revoked. Run
      `certbot certonly --manual --preferred-challenges dns -d <domain>`,
      delete the certificate that issues, then run
-     `certbot revoke --cert-path <certificate from crt.sh> --reason keyCompromise`
-     for each. The new server's proxy has its own ACME account and key, and
-     issues a certificate with a new key: never copy the old server's
-     `/data/coolify/proxy/` to it.
+     `certbot revoke --cert-path <certificate from crt.sh> --reason cessationOfOperation`
+     for each. Let's Encrypt records a certificate your account did not
+     order as `cessationOfOperation`, whatever reason you ask for, and
+     blocks no key. Chrome, which does not pass every revocation reason on
+     to its users, may go on trusting such a certificate until it expires.
+     For a certificate from another CA, which `crt.sh` names as its issuer,
+     add `--server <that CA's ACME directory URL>` to both commands, or use
+     that CA's own revocation process.
    - The owner password, locked in step 4. Run
      `docker exec "api-$NEW" node apps/api/dist/src/scripts/owner-recovery.js`
      and send the customer the code and the `/recover` link it prints. The

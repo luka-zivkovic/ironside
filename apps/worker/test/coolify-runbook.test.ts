@@ -33,6 +33,40 @@ const createdTables = (sql: string) =>
     body
   }));
 
+/**
+ * Each table the migrations leave, with its columns and the text that defines
+ * it: its `create table`, then each `alter table` that adds, drops or renames
+ * a column, in order.
+ */
+const schema = (sql: string) => {
+  const text = sql.replace(/--[^\n]*/g, "");
+  const tables = new Map(createdTables(text).map(({ name, body }) => {
+    let flat = body;
+    while (/\([^()]*\)/.test(flat)) flat = flat.replace(/\([^()]*\)/g, "");
+    const columns = flat
+      .split(",")
+      .map((part) => /^\s*(\w+)/.exec(part)?.[1]?.toLowerCase() ?? "")
+      .filter((name) => name !== "" && !["constraint", "primary", "unique", "check", "foreign", "exclude", "like"].includes(name));
+    return [name, { columns: new Set(columns), text: body }];
+  }));
+  for (const [, name = "", body = ""] of text.matchAll(/alter table (?:if exists )?(?:only )?(\w+)([^;]*);/gi)) {
+    const table = tables.get(name.toLowerCase());
+    if (!table) continue;
+    table.text += `\n${body}`;
+    for (const [, added, dropped, from, to] of body.matchAll(
+      /\badd (?!constraint\b|primary\b|unique\b|check\b|foreign\b|exclude\b)(?:column )?(?:if not exists )?(\w+)|\bdrop column (?:if exists )?(\w+)|\brename column (\w+) to (\w+)/gi
+    )) {
+      if (added) table.columns.add(added.toLowerCase());
+      else if (dropped) table.columns.delete(dropped.toLowerCase());
+      else if (from && to) {
+        table.columns.delete(from.toLowerCase());
+        table.columns.add(to.toLowerCase());
+      }
+    }
+  }
+  return tables;
+};
+
 /** The managed-instance runbook: rollout, backup and restore. */
 const runbook = async () => {
   const docs = await read("docs/coolify.md");
@@ -206,15 +240,9 @@ describe("Managed-instance runbook in docs/coolify.md", () => {
     const [docs, sql] = await Promise.all([runbook(), migrationSql()]);
 
     // Tables the scheduler claims work from: those with a next_run_at column,
-    // whether created with it or given it by any clause of an alter table.
-    const scheduled = new Set([
-      ...createdTables(sql)
-        .filter(({ body }) => /\bnext_run_at\b/i.test(body))
-        .map(({ name }) => name),
-      ...[...sql.matchAll(/alter table (?:if exists )?(\w+)([^;]*);/gi)]
-        .filter(([, , body = ""]) => /\badd column (?:if not exists )?next_run_at\b/i.test(body))
-        .map((match) => match[1]?.toLowerCase())
-    ]);
+    // whether created with it or given it by an alter table.
+    const tables = schema(sql);
+    const scheduled = new Set([...tables].filter(([, { columns }]) => columns.has("next_run_at")).map(([name]) => name));
     expect(scheduled.size).toBeGreaterThanOrEqual(4);
 
     // One psql run in the restored Service turns them all off.
@@ -224,6 +252,7 @@ describe("Managed-instance runbook in docs/coolify.md", () => {
     expect([run?.[2], run?.[3]]).toEqual(["postgres", "NEW"]);
     const disabled = [...(run?.[1] ?? "").matchAll(/update (\w+) set enabled = false/g)].map((match) => match[1]);
     expect(new Set(disabled)).toEqual(scheduled);
+    expect(disabled.filter((table = "") => !tables.get(table)?.columns.has("enabled"))).toEqual([]);
     const [updates = 0, start = 0] = positions(docs, [run?.[0] ?? "", 'docker start "api-$NEW" "worker-$NEW"']);
     expect(updates).toBeLessThan(start);
   });
@@ -373,6 +402,11 @@ describe("Managed-instance runbook in docs/coolify.md", () => {
       "If none is listed, every copy from before the break-in has expired, and each one left may carry it: restore none of them, and tell the customer."
     );
 
+    // Only a copy whose files are missing or damaged gives way to an older one.
+    expect(step(recovery, 4)).toContain(
+      "If `RESTORE` fails because a file of the backup is missing or damaged, as when the copy was still uploading at `AT`, run it again with the next older copy. After any other error, such as a full disk, fix the cause and run it again with the same copy."
+    );
+
     // The restore reads every file of the copy as it was then.
     expect(recovery).toContain('`ironside-restore "$NEW" <copy> "$AT"`');
     const restoreScript = commands(script(docs, "ironside-restore"));
@@ -422,7 +456,7 @@ describe("Managed-instance runbook in docs/coolify.md", () => {
     const recovery = section(docs, "Recover from a break-in", 3);
     const restore = section(docs, "Restore an instance", 3);
     const restoreSteps = restore.slice(restore.indexOf("\n1. "));
-    const tables = createdTables(sql);
+    const tables = schema(sql);
 
     // The recovery changes restore step 4, which runs before step 7 starts api and worker.
     expect(step(restoreSteps, 7)).toContain('docker start "api-$NEW" "worker-$NEW"');
@@ -430,57 +464,107 @@ describe("Managed-instance runbook in docs/coolify.md", () => {
     const run = /echo "((?:update [^;"]+; ?)+)" \| docker exec -i "postgres-\$NEW" sh -c 'psql -v ON_ERROR_STOP=1 /.exec(change);
     expect(run).not.toBeNull();
     const updates = new Map(
-      [...(run?.[1] ?? "").matchAll(/update (\w+) set ([^;]+?)(?: where ([^;]+))?;/g)].map(([, table, set, where]) => [table, { set, where }])
+      [...(run?.[1] ?? "").matchAll(/update (\w+) set ([^;]+?)(?: where ([^;]+))?;/g)].map(([, table = "", set = "", where]) => [table, { set, where }])
     );
+
+    // psql commits each statement on its own, so one that fails would leave
+    // the rest undone: every table and column each update names exists.
+    for (const [table, { set, where }] of updates) {
+      const named = [...set.matchAll(/(?:^|,\s*)(\w+) = /g), ...(where ?? "").matchAll(/(\w+) (?:is|=|<>|<|>) /g)].map((match) => match[1] ?? "");
+      expect(tables.has(table), table).toBe(true);
+      expect(named.filter((column) => !tables.get(table)?.columns.has(column)), table).toEqual([]);
+    }
+
+    // Tables that hold a hash of a token, key, secret or password. Single-use
+    // owner codes expire minutes after they are issued, so none in a copy from
+    // before the break-in still works.
+    const credential = /^(?:\w+_)?(?:token|key|secret|password)_(?:hash|digest)$/;
+    const expiring = new Set(["owner_auth_challenges"]);
+    for (const name of expiring) expect(tables.get(name)?.columns.has("expires_at"), name).toBe(true);
+    const holding = [...tables].filter(([, { columns }]) => [...columns].some((column) => credential.test(column)));
+    const revocable = holding.filter(([, { columns }]) => columns.has("revoked_at"));
+    const locked = holding.filter(([name, { columns }]) => !columns.has("revoked_at") && !expiring.has(name));
+    expect(revocable.length).toBeGreaterThanOrEqual(2);
+    expect(locked.length).toBeGreaterThanOrEqual(1);
 
     // Every table of tokens that can be revoked is revoked, with each column
     // its revocation check requires.
-    const revocable = tables.filter(({ body }) => /^\s+token_hash\b/m.test(body) && /^\s+revoked_at\b/m.test(body));
-    expect(revocable.length).toBeGreaterThanOrEqual(2);
-    for (const { name, body } of revocable) {
+    for (const [name, { text }] of revocable) {
       const update = updates.get(name);
       expect(update?.where, name).toBe("revoked_at is null");
       expect(update?.set, name).toMatch(/^revoked_at = now\(\)/);
-      for (const [, column] of body.matchAll(/revoked_at is not null and (\w+) is not null/g)) {
+      for (const [, column] of text.matchAll(/revoked_at is not null and (\w+) is not null/g)) {
         expect(update?.set, name).toMatch(new RegExp(`\\b${column} = '[^']+'`));
       }
     }
 
-    // Every stored password becomes a value no password matches.
+    // In every other table, every stored hash becomes a value no password matches.
     const { verifyOwnerPassword } = (await import(new URL("apps/api/src/lib/passwords.ts", root).href)) as {
       verifyOwnerPassword: (password: string, encoded: string) => Promise<boolean>;
     };
-    const passwords = tables.filter(({ body }) => /^\s+password_hash\b/m.test(body));
-    expect(passwords.length).toBeGreaterThanOrEqual(1);
-    for (const { name } of passwords) {
+    for (const [name, { columns }] of locked) {
       const update = updates.get(name);
       expect(update?.where, name).toBeUndefined();
-      const locked = /\bpassword_hash = '([^']*)'/.exec(update?.set ?? "")?.[1];
-      expect(locked, name).toBeDefined();
-      for (const password of [locked ?? "", "", "correct horse battery staple"]) {
-        expect(await verifyOwnerPassword(password, locked ?? "")).toBe(false);
+      for (const column of [...columns].filter((column) => credential.test(column))) {
+        const value = new RegExp(`\\b${column} = '([^']*)'`).exec(update?.set ?? "")?.[1];
+        expect(value, `${name}.${column}`).toBeDefined();
+        for (const password of [value ?? "", "", "correct horse battery staple"]) {
+          expect(await verifyOwnerPassword(password, value ?? "")).toBe(false);
+        }
       }
     }
 
-    // The old certificates are revoked before owner recovery and new machine
-    // credentials reach the customer through the domain.
+    // The recovery code lasts as long as the doc says on a Coolify instance.
     const replace = step(recovery, 6);
+    const minutes = /env\.AUTH_CHALLENGE_TTL_SECONDS,\s+(\d+) \* 60,/.exec(config)?.[1];
+    expect(minutes).toBeDefined();
+    expect(compose).not.toContain("AUTH_CHALLENGE_TTL_SECONDS");
+    expect(replace).toContain(`The code works until the \`Expires\` time it prints, ${minutes} minutes after it was issued;`);
+    expect(ownerRecovery).toContain("console.log(`Expires: ");
+  });
+
+  it("revokes the old certificates for the reason Let's Encrypt records, before anything reaches the customer", async () => {
+    const [docs, spec] = await Promise.all([read("docs/coolify.md"), read("spec/self-host-release-v1.md")]);
+    const recovery = section(docs, "Recover from a break-in", 3);
+    const replace = step(recovery, 6);
+
+    // The old server is cut off at its provider before anything else.
+    expect(step(recovery, 1)).toContain("then cut the server off the network from the provider's side");
+
+    // Let's Encrypt records keyCompromise, and blocks the key, only for a
+    // revocation signed with the certificate's own key. It records any other
+    // by an account that did not order the certificate as cessationOfOperation.
+    const revocations = [...replace.matchAll(/certbot revoke [^`]*/g)].map((match) => match[0].trim());
+    expect(revocations.length).toBe(2);
+    for (const command of revocations) {
+      expect(command).toMatch(command.includes(" --key-path ") ? / --reason keyCompromise$/ : / --reason cessationOfOperation$/);
+    }
+    // The key comes from the old proxy's store, in the snapshot, never the new server.
+    const key = / --key-path (\S+)/.exec(revocations.find((command) => command.includes(" --key-path ")) ?? "")?.[1];
+    expect(key).toBeDefined();
+    expect(replace).toContain(`| .key' acme.json | base64 -d > ${key} `);
+    expect(replace).toContain("`/data/coolify/proxy/acme.json`. Copy that file from the snapshot of step 1 to your machine");
+    expect(replace).toContain("never copy the old server's `/data/coolify/proxy/` to it.");
+
+    // The spec claims keyCompromise only where the revocation is signed with the key.
+    const claims = spec.split(/(?<=\.) /).filter((sentence) => sentence.includes("keyCompromise"));
+    expect(claims.length).toBeGreaterThanOrEqual(1);
+    for (const claim of claims) expect(claim).toContain("signed with its own key");
+    expect(spec).toContain("revoked by proof of domain control, which Let's Encrypt records as `cessationOfOperation`");
+
+    // The certificates go first, and nothing reaches the customer until the
+    // domain resolves only to the new server.
     const order = positions(replace, [
+      "Send the customer nothing below until the domain resolves only to the new server",
       "- The domain's TLS certificates.",
-      "certbot revoke --cert-path <certificate from crt.sh> --reason keyCompromise",
+      revocations.find((command) => command.includes(" --key-path ")) ?? "",
+      revocations.find((command) => !command.includes(" --key-path ")) ?? "",
       "- The owner password, locked in step 4.",
       'docker exec "api-$NEW" node apps/api/dist/src/scripts/owner-recovery.js',
       "- Machine credentials, revoked in step 4. Once the customer has claimed recovery,",
       "- Export, forward, webhook and import-source credentials."
     ]);
     expect(order).toEqual(ascending(order));
-
-    // The recovery code lasts as long as the doc says on a Coolify instance.
-    const minutes = /env\.AUTH_CHALLENGE_TTL_SECONDS,\s+(\d+) \* 60,/.exec(config)?.[1];
-    expect(minutes).toBeDefined();
-    expect(compose).not.toContain("AUTH_CHALLENGE_TTL_SECONDS");
-    expect(replace).toContain(`The code works until the \`Expires\` time it prints, ${minutes} minutes after it was issued;`);
-    expect(ownerRecovery).toContain("console.log(`Expires: ");
   });
 
   it("links only to sections that exist", async () => {
