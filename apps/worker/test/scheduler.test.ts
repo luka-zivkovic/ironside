@@ -135,6 +135,7 @@ describe("startScheduler", () => {
       pool,
       clickhouse,
       defaultRetentionDays: 90,
+      allowPrivateImportExportDestinations: true,
       defaultTraceQuietPeriodSeconds: 0,
       tickIntervalMs: 60_000, // don't tick again during the test; runTick() fires once immediately
       retentionIntervalMs: 3_600_000
@@ -177,6 +178,7 @@ describe("startScheduler", () => {
       pool,
       clickhouse,
       defaultRetentionDays: 90,
+      allowPrivateImportExportDestinations: true,
       defaultTraceQuietPeriodSeconds: 0,
       tickIntervalMs: 60_000,
       retentionIntervalMs: 3_600_000,
@@ -217,6 +219,7 @@ describe("startScheduler", () => {
       pool,
       clickhouse,
       defaultRetentionDays: 90,
+      allowPrivateImportExportDestinations: true,
       defaultTraceQuietPeriodSeconds: 0,
       tickIntervalMs: 60_000,
       retentionIntervalMs: 3_600_000
@@ -271,6 +274,7 @@ describe("startScheduler", () => {
       pool,
       clickhouse,
       defaultRetentionDays: 90,
+      allowPrivateImportExportDestinations: true,
       defaultTraceQuietPeriodSeconds: 0,
       tickIntervalMs: 60_000,
       retentionIntervalMs: 3_600_000,
@@ -318,6 +322,7 @@ describe("startScheduler", () => {
       pool,
       clickhouse,
       defaultRetentionDays: 90,
+      allowPrivateImportExportDestinations: true,
       defaultTraceQuietPeriodSeconds: 0,
       tickIntervalMs: 60_000,
       retentionIntervalMs: 3_600_000,
@@ -369,6 +374,7 @@ describe("startScheduler", () => {
       pool,
       clickhouse,
       defaultRetentionDays: 90,
+      allowPrivateImportExportDestinations: true,
       defaultTraceQuietPeriodSeconds: 0,
       tickIntervalMs: 60_000,
       retentionIntervalMs: 3_600_000,
@@ -433,6 +439,7 @@ describe("startScheduler", () => {
       pool,
       clickhouse,
       defaultRetentionDays: 90,
+      allowPrivateImportExportDestinations: true,
       defaultTraceQuietPeriodSeconds: 0,
       tickIntervalMs: 60_000,
       retentionIntervalMs: 3_600_000,
@@ -495,6 +502,7 @@ describe("startScheduler", () => {
       pool,
       clickhouse,
       defaultRetentionDays: 90,
+      allowPrivateImportExportDestinations: true,
       defaultTraceQuietPeriodSeconds: 0,
       tickIntervalMs: 60_000,
       retentionIntervalMs: 3_600_000
@@ -523,6 +531,61 @@ describe("startScheduler", () => {
     });
   });
 
+  it("with ALLOW_PRIVATE_IMPORT_EXPORT_DESTINATIONS false, fails an import and an export aimed at a private address and records the refusal", async () => {
+    const orgId = `org_${ulid()}`;
+    const guardedProjectId = `proj_${ulid()}`;
+    await pool.query("insert into organizations (id, name) values ($1, $2)", [orgId, "scheduler-test-private-destinations"]);
+    await pool.query("insert into projects (id, organization_id, name) values ($1, $2, $3)", [
+      guardedProjectId,
+      orgId,
+      "scheduler-test-private-destinations-project"
+    ]);
+    await upsertImportSource(pool, {
+      id: `import_src_${ulid()}`,
+      projectId: guardedProjectId,
+      provider: "langfuse",
+      encryptedCredentials: encryptSecret(
+        JSON.stringify({ provider: "langfuse", publicKey: "pk", secretKey: "sk", baseUrl: "http://127.0.0.1:9" })
+      )
+    });
+    // The local MinIO, which the export would otherwise reach.
+    const exportConfig = await createExportConfig(pool, {
+      id: `export_${ulid()}`,
+      projectId: guardedProjectId,
+      name: "private-destination export",
+      format: "jsonl",
+      filter: {},
+      destinationBucket: "ironside-scheduler-test",
+      destinationPrefix: "",
+      destinationEndpoint: config.storage.endpoint,
+      destinationRegion: config.storage.region,
+      destinationAccessKeyId: config.storage.accessKeyId,
+      destinationSecretAccessKeyEncrypted: encryptSecret(config.storage.secretAccessKey)
+    });
+
+    scheduler = startScheduler({
+      pool,
+      clickhouse,
+      defaultRetentionDays: 90,
+      allowPrivateImportExportDestinations: false,
+      defaultTraceQuietPeriodSeconds: 0,
+      tickIntervalMs: 60_000,
+      retentionIntervalMs: 3_600_000,
+      onError: () => undefined
+    });
+
+    await waitFor(async () => {
+      const checkpoint = await getImportCheckpoint(pool, guardedProjectId, "langfuse");
+      const exported = await getExportConfig(pool, guardedProjectId, exportConfig.id);
+      return checkpoint?.status === "error" && exported?.lastRunStatus === "error";
+    });
+    const checkpoint = await getImportCheckpoint(pool, guardedProjectId, "langfuse");
+    expect(checkpoint?.lastError).toMatch(/non-public address: 127\.0\.0\.1/);
+    const exported = await getExportConfig(pool, guardedProjectId, exportConfig.id);
+    expect(exported?.lastRunError).toMatch(/non-public address/);
+    expect(exported?.feedCursor).toBeNull();
+  });
+
   it("stop() prevents further ticks", async () => {
     const exportConfig = await createExportConfig(pool, {
       id: `export_${ulid()}`,
@@ -547,6 +610,7 @@ describe("startScheduler", () => {
       pool,
       clickhouse,
       defaultRetentionDays: 90,
+      allowPrivateImportExportDestinations: true,
       defaultTraceQuietPeriodSeconds: 0,
       tickIntervalMs: 60_000,
       retentionIntervalMs: 3_600_000

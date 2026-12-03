@@ -16,10 +16,13 @@ import { Hono } from "hono";
 import type { Pool } from "pg";
 import { ulid } from "ulid";
 import type { AuthEnv } from "../middleware/auth.js";
+import { nonPublicDestinationIssue } from "../lib/destination-guard.js";
 import { toEnabledPollIntervalUpdate } from "../lib/exact-optional.js";
 
 export interface ImportSourcesDeps {
   pool: Pool;
+  /** ALLOW_PRIVATE_IMPORT_EXPORT_DESTINATIONS; false refuses a baseUrl at a private or reserved address. */
+  allowPrivateDestinations: boolean;
 }
 
 // Day-2 CRUD for import_sources — the credentials + scheduling
@@ -60,6 +63,11 @@ export function importSourcesRoutes(deps: ImportSourcesDeps): Hono<AuthEnv> {
     }
     const { pollIntervalSeconds, ...credentials } = parsed.data;
     const projectId = c.get("projectId");
+    // A LangSmith source without a baseUrl uses LangSmith's public API.
+    if (!deps.allowPrivateDestinations && credentials.baseUrl !== undefined) {
+      const issue = await nonPublicDestinationIssue("baseUrl", credentials.baseUrl);
+      if (issue) return c.json({ error: "invalid request", issues: [issue] }, 400);
+    }
 
     const upserted = await upsertImportSource(deps.pool, {
       id: `import_src_${ulid()}`,

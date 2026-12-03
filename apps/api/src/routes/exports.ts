@@ -16,10 +16,13 @@ import { Hono } from "hono";
 import type { Pool } from "pg";
 import { ulid } from "ulid";
 import type { AuthEnv } from "../middleware/auth.js";
+import { nonPublicDestinationIssue } from "../lib/destination-guard.js";
 import { toEnabledPollIntervalUpdate, toFilter } from "../lib/exact-optional.js";
 
 export interface ExportsDeps {
   pool: Pool;
+  /** ALLOW_PRIVATE_IMPORT_EXPORT_DESTINATIONS; false refuses a destinationEndpoint at a private or reserved address. */
+  allowPrivateDestinations: boolean;
 }
 
 // Day-2 CRUD for export_configs — the destinations apps/worker's scheduler
@@ -66,6 +69,10 @@ export function exportsRoutes(deps: ExportsDeps): Hono<AuthEnv> {
     }
     const body = parsed.data;
     const projectId = c.get("projectId");
+    if (!deps.allowPrivateDestinations) {
+      const issue = await nonPublicDestinationIssue("destinationEndpoint", body.destinationEndpoint);
+      if (issue) return c.json({ error: "invalid request", issues: [issue] }, 400);
+    }
 
     const created = await createExportConfig(deps.pool, {
       id: `export_${ulid()}`,

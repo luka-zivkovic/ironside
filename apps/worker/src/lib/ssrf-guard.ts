@@ -1,53 +1,24 @@
 import { lookup as lookupCallback, type LookupAddress, type LookupAllOptions, type LookupOptions } from "node:dns";
-import { lookup } from "node:dns/promises";
-import { BlockList, isIP } from "node:net";
+import { Agent as HttpAgent, type ClientRequestArgs } from "node:http";
+import { Agent as HttpsAgent } from "node:https";
+import { isIP } from "node:net";
+import type { Duplex } from "node:stream";
+import { assertPublicHttpDestination, isPrivateOrReservedAddress, NonPublicAddressError } from "@ironside/shared";
 import { Agent, buildConnector, fetch as undiciFetch } from "undici";
 
 /**
- * Blocks server-side requests to a customer-supplied URL from reaching
- * loopback/link-local/private/internal network ranges. Webhook and OTLP
- * forward rules send to a URL a project admin can set via the API, so
- * without this check the worker is a general-purpose SSRF proxy into
- * whatever network it runs on (cloud metadata endpoints, internal admin
- * panels, other services on the same private network). S3 export endpoints
- * and the LangFuse and LangSmith import base URLs are not guarded: they
- * commonly point at self-hosted services on a private network (the bundled
- * MinIO, a self-hosted LangFuse).
+ * Keeps server-side requests to a customer-supplied URL from reaching
+ * loopback/link-local/private/internal network ranges. The address rules and
+ * the once-per-run check live in @ironside/shared (address-guard.ts), which
+ * the API uses too; this module checks each connection the worker makes.
  *
- * Resolves the hostname and checks the actual resolved IP(s), not just
- * the hostname string, so a public-looking hostname that resolves to a
- * private address is still blocked. This check runs once, before a run's
- * requests; `publicFetch` checks each connection again, at the address it
- * connects to, so a hostname that re-resolves in between (DNS rebinding)
- * is blocked as well.
+ * Webhook and OTLP forward deliveries always send through `publicFetch`. The
+ * LangFuse and LangSmith importers send through it, and S3 exports connect
+ * through `createGuardedAgents`, when ALLOW_PRIVATE_IMPORT_EXPORT_DESTINATIONS
+ * is false; when it is true (the default, for self-hosted installs whose
+ * bundled MinIO or LangFuse is on a private network) they connect as before.
  */
-export async function assertPublicHttpDestination(rawUrl: string): Promise<void> {
-  const url = new URL(rawUrl);
-  if (url.protocol !== "https:" && url.protocol !== "http:") {
-    throw new Error(`destination URL must be http or https, got: ${url.protocol}`);
-  }
-
-  // URL.hostname keeps the brackets for an IPv6 literal (e.g. "[::1]") —
-  // isIP() and dns.lookup() both expect the bracket-free form.
-  const hostname = url.hostname.replace(/^\[|\]$/g, "");
-  const addresses =
-    isIP(hostname) !== 0
-      ? [hostname]
-      : (await lookup(hostname, { all: true })).map((entry) => entry.address);
-
-  for (const address of addresses) {
-    if (isPrivateOrReservedAddress(address)) {
-      throw new NonPublicAddressError(address);
-    }
-  }
-}
-
-export class NonPublicAddressError extends Error {
-  constructor(address: string) {
-    super(`destination URL resolves to a non-public address: ${address}`);
-    this.name = "NonPublicAddressError";
-  }
-}
+export { assertPublicHttpDestination, isPrivateOrReservedAddress, NonPublicAddressError };
 
 type LookupCallback = (
   error: NodeJS.ErrnoException | null,
@@ -138,7 +109,8 @@ export function createGuardedLookup(
 }
 
 /**
- * The fetch webhook and OTLP forward deliveries use: see createGuardedFetch.
+ * The fetch webhook and OTLP forward deliveries use, and the importers when
+ * private destinations are not allowed: see createGuardedFetch.
  * It connects directly, ignoring HTTP_PROXY and NODE_USE_ENV_PROXY, since a
  * proxy would make the connection-time check meaningless.
  */
@@ -151,90 +123,44 @@ export const publicFetch: typeof fetch = createGuardedFetch();
  */
 export const anyAddressFetch: typeof fetch = createGuardedFetch({ isBlockedAddress: () => false });
 
-/**
- * IPv4 ranges that are not globally reachable (the IANA special-purpose
- * address registry), plus multicast and the reserved block.
- */
-const BLOCKED_IPV4 = blockList("ipv4", [
-  ["0.0.0.0", 8], // "this network"
-  ["10.0.0.0", 8], // private
-  ["100.64.0.0", 10], // shared address space: carrier-grade NAT, some clouds' metadata (100.100.100.200)
-  ["127.0.0.0", 8], // loopback
-  ["169.254.0.0", 16], // link-local, including the cloud metadata address 169.254.169.254
-  ["172.16.0.0", 12], // private
-  ["192.0.0.0", 24], // IETF protocol assignments
-  ["192.0.2.0", 24], // documentation
-  ["192.88.99.0", 24], // 6to4 relay anycast (deprecated)
-  ["192.168.0.0", 16], // private
-  ["198.18.0.0", 15], // benchmarking
-  ["198.51.100.0", 24], // documentation
-  ["203.0.113.0", 24], // documentation
-  ["224.0.0.0", 4], // multicast
-  ["240.0.0.0", 4] // reserved, including broadcast
-]);
-
-/** IPv6 ranges that are not globally reachable. Forms embedding an IPv4 address are checked by that address. */
-const BLOCKED_IPV6 = blockList("ipv6", [
-  ["64:ff9b:1::", 48], // local-use NAT64
-  ["100::", 64], // discard-only
-  ["100:0:0:1::", 64], // dummy prefix
-  ["2001::", 23], // IETF protocol assignments, including Teredo and benchmarking
-  ["2001:db8::", 32], // documentation
-  ["3fff::", 20], // documentation
-  ["5f00::", 16], // SRv6 segment identifiers
-  ["fc00::", 7], // unique local
-  ["fe80::", 10], // link-local
-  ["fec0::", 10], // site-local (deprecated)
-  ["ff00::", 8] // multicast
-]);
-
-function blockList(type: "ipv4" | "ipv6", subnets: [string, number][]): BlockList {
-  const list = new BlockList();
-  for (const [network, prefix] of subnets) list.addSubnet(network, prefix, type);
-  return list;
-}
-
-/** Whether a connection to `address` is refused. Anything that is not an IP address is refused too. */
-export function isPrivateOrReservedAddress(address: string): boolean {
-  const unzoned = address.split("%")[0]!;
-  const family = isIP(unzoned);
-  if (family === 4) return BLOCKED_IPV4.check(unzoned, "ipv4");
-  if (family !== 6) return true;
-  const embedded = embeddedIpv4(ipv6Bytes(unzoned));
-  if (embedded !== undefined) return BLOCKED_IPV4.check(embedded, "ipv4");
-  return BLOCKED_IPV6.check(unzoned, "ipv6");
+export interface GuardedAgents {
+  httpAgent: HttpAgent;
+  httpsAgent: HttpsAgent;
 }
 
 /**
- * The IPv4 address an IPv6 address carries, for the forms that route to it:
- * IPv4-mapped (::ffff:0:0/96), IPv4-translated (::ffff:0:0:0/96),
- * IPv4-compatible (::/96, which makes :: and ::1 into 0.0.0.0 and 0.0.0.1,
- * both refused), NAT64 (64:ff9b::/96) and 6to4 (2002::/16).
+ * Node http and https agents whose connections go only to public addresses,
+ * for clients that take an agent rather than a fetch, such as the AWS SDK's
+ * S3 client. A hostname is resolved by the guarded lookup, as in
+ * createGuardedFetch, and the socket connects to the addresses it checked. An
+ * IP address in the URL is never passed to a lookup, so it is checked before
+ * the agent connects. A refused connection fails the request with
+ * NonPublicAddressError. The agents connect directly, never through a proxy.
  */
-function embeddedIpv4(bytes: number[]): string | undefined {
-  const zero = (from: number, to: number) => bytes.slice(from, to).every((byte) => byte === 0);
-  const ipv4 = (from: number) => bytes.slice(from, from + 4).join(".");
-  if (zero(0, 10) && bytes[10] === 0xff && bytes[11] === 0xff) return ipv4(12);
-  if (zero(0, 8) && bytes[8] === 0xff && bytes[9] === 0xff && zero(10, 12)) return ipv4(12);
-  if (zero(0, 12)) return ipv4(12);
-  if (bytes[0] === 0x00 && bytes[1] === 0x64 && bytes[2] === 0xff && bytes[3] === 0x9b && zero(4, 12)) return ipv4(12);
-  if (bytes[0] === 0x20 && bytes[1] === 0x02) return ipv4(2);
-  return undefined;
-}
+export function createGuardedAgents(options: GuardedFetchOptions = {}): GuardedAgents {
+  const isBlocked = options.isBlockedAddress ?? isPrivateOrReservedAddress;
+  const lookup = createGuardedLookup(options);
+  const refusedLiteral = (host: string | null | undefined): NonPublicAddressError | undefined => {
+    const literal = (host ?? "").replace(/^\[|\]$/g, "");
+    return isIP(literal) !== 0 && isBlocked(literal) ? new NonPublicAddressError(literal) : undefined;
+  };
 
-/** The 16 bytes of a valid IPv6 address, in any of its textual forms. */
-function ipv6Bytes(address: string): number[] {
-  let text = address.toLowerCase();
-  const dotted = /(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(text);
-  if (dotted) {
-    const [a, b, c, d] = dotted.slice(1).map(Number) as [number, number, number, number];
-    text = `${text.slice(0, dotted.index)}${((a << 8) | b).toString(16)}:${((c << 8) | d).toString(16)}`;
-  }
-  const groups = (part: string) => (part === "" ? [] : part.split(":").map((group) => Number.parseInt(group, 16)));
-  const [head = "", tail] = text.split("::");
-  const words =
-    tail === undefined
-      ? groups(head)
-      : [...groups(head), ...new Array<number>(8 - groups(head).length - groups(tail).length).fill(0), ...groups(tail)];
-  return words.flatMap((word) => [word >> 8, word & 0xff]);
+  // Node's agents open every socket through createConnection.
+  const guarded = <T extends HttpAgent>(agent: T): T => {
+    const createConnection = agent.createConnection.bind(agent);
+    agent.createConnection = (connectOptions: ClientRequestArgs, callback?: (error: Error | null, stream: Duplex) => void) => {
+      const refused = refusedLiteral(connectOptions.host);
+      if (!refused) return createConnection(connectOptions, callback);
+      // The agent fails the request with the error given to the callback.
+      callback?.(refused, undefined as unknown as Duplex);
+      return undefined;
+    };
+    return agent;
+  };
+
+  // keepAlive and maxSockets match the AWS SDK's own default agents.
+  return {
+    httpAgent: guarded(new HttpAgent({ keepAlive: true, maxSockets: 50, lookup })),
+    httpsAgent: guarded(new HttpsAgent({ keepAlive: true, maxSockets: 50, lookup }))
+  };
 }

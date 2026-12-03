@@ -17,6 +17,7 @@ describe("scheduler with Postgres unreachable", () => {
       pool,
       clickhouse: {} as ClickHouseClient,
       defaultRetentionDays: 90,
+      allowPrivateImportExportDestinations: true,
       tickIntervalMs: 60_000,
       retentionIntervalMs: 3_600_000,
       onError: (subsystem) => errors.push(subsystem),

@@ -1,4 +1,4 @@
-import { getOtlpForwardRule, runMigrations as runPgMigrations } from "@ironside/db";
+import { getOtlpForwardRule, listExportConfigs, runMigrations as runPgMigrations } from "@ironside/db";
 import { createClickHouseClient, runMigrations as runChMigrations } from "@ironside/clickhouse";
 import { createIngestQueue } from "@ironside/queue";
 import { decryptSecret } from "@ironside/shared";
@@ -167,6 +167,54 @@ describe("exports CRUD (/api/v1/exports)", () => {
 
     const patch = await req("PATCH", `/api/v1/exports/${created.id}`, apiKey, { enabled: null });
     expect(patch.status).toBe(400);
+  });
+});
+
+describe("exports with ALLOW_PRIVATE_IMPORT_EXPORT_DESTINATIONS=false", () => {
+  const guarded = createApp({
+    pgPool: pool,
+    clickhouse,
+    redis,
+    storage,
+    queue,
+    webOrigins: ["http://localhost:5174"],
+    defaultRateLimitPerMinute: 10000,
+    allowPrivateImportExportDestinations: false
+  });
+  const create = (destinationEndpoint: string) =>
+    guarded.request(`/api/v1/projects/${otherProjectId}/exports`, {
+      method: "POST",
+      headers: ownerHeaders(ownerCookie, { "content-type": "application/json" }),
+      body: JSON.stringify({
+        name: "guarded-export",
+        destinationBucket: "my-bucket",
+        destinationEndpoint,
+        destinationAccessKeyId: "AKIA...",
+        destinationSecretAccessKey: "super-secret-value"
+      })
+    });
+
+  it("refuses an endpoint at a private address, or at a hostname resolving to one, with 400 and saves nothing", async () => {
+    const before = await listExportConfigs(pool, otherProjectId);
+    for (const endpoint of ["http://169.254.169.254", "http://172.20.0.4:9000", "http://[::1]:9000", "http://localhost:9010"]) {
+      const res = await create(endpoint);
+      expect(res.status, endpoint).toBe(400);
+      const body = (await res.json()) as { error: string; issues: { path: string[]; message: string }[] };
+      expect(body.error).toBe("invalid request");
+      expect(body.issues[0]).toMatchObject({
+        path: ["destinationEndpoint"],
+        message: expect.stringMatching(/non-public address/)
+      });
+    }
+    expect(await listExportConfigs(pool, otherProjectId)).toEqual(before);
+  });
+
+  it("accepts a public endpoint and a host that does not resolve", async () => {
+    const created = [await create("https://8.8.8.8"), await create("https://does-not-resolve.invalid")];
+    // The worker checks the address again when it connects.
+    expect(created.map((res) => res.status)).toEqual([201, 201]);
+    const ids = await Promise.all(created.map(async (res) => ((await res.json()) as { id: string }).id));
+    await pool.query("delete from export_configs where id = any($1)", [ids]);
   });
 });
 

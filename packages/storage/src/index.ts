@@ -1,4 +1,6 @@
 import { createReadStream } from "node:fs";
+import type { Agent as HttpAgent } from "node:http";
+import type { Agent as HttpsAgent } from "node:https";
 import {
   CreateBucketCommand,
   DeleteObjectCommand,
@@ -17,6 +19,16 @@ export interface StorageConfig {
   accessKeyId: string;
   secretAccessKey: string;
   bucket: string;
+}
+
+/**
+ * How the client connects. By default the AWS SDK's own agents; an export
+ * destination may pass agents that refuse private addresses
+ * (spec/scheduled-export-v1.md). The client's close() destroys them.
+ */
+export interface ObjectStorageConnection {
+  httpAgent: HttpAgent;
+  httpsAgent: HttpsAgent;
 }
 
 export class InvalidJsonObjectError extends Error {
@@ -99,8 +111,12 @@ export interface StoredObject {
   lastModified?: Date;
 }
 
-export function createObjectStorage(config: StorageConfig): ObjectStorage {
-  // forcePathStyle is required for MinIO and harmless for AWS S3.
+export function createObjectStorage(
+  config: StorageConfig,
+  connection?: ObjectStorageConnection
+): ObjectStorage {
+  // forcePathStyle is required for MinIO and harmless for AWS S3. It also
+  // keeps every request on the endpoint's own host, the one the agents check.
   const client = new S3Client({
     endpoint: config.endpoint,
     region: config.region,
@@ -108,7 +124,10 @@ export function createObjectStorage(config: StorageConfig): ObjectStorage {
       accessKeyId: config.accessKeyId,
       secretAccessKey: config.secretAccessKey
     },
-    forcePathStyle: true
+    forcePathStyle: true,
+    ...(connection && {
+      requestHandler: { httpAgent: connection.httpAgent, httpsAgent: connection.httpsAgent }
+    })
   });
 
   async function* listObjects(

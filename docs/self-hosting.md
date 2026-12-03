@@ -118,6 +118,7 @@ All configuration is environment variables, set directly on the `api`/`worker` s
 | `DEFAULT_RATE_LIMIT_PER_MINUTE` | `300` | Platform-default per-project machine-write rate limit shared by ingest, media upload, and score writes; override per project via session-authenticated `PATCH /api/v1/projects/:projectId/quotas` |
 | `DEFAULT_TRACE_QUIET_PERIOD_SECONDS` | `300` | Seconds without trace/observation activity before automated consumers treat a trace as settled. Set identically on API and worker; override per project with `traceQuietPeriodSeconds` via session-authenticated `PATCH /api/v1/projects/:projectId/quotas` |
 | `IRONSIDE_ENCRYPTION_SECRET` | unset | Encrypts export/forward/webhook/import-source credentials at rest (AES-256-GCM) in Postgres. Required before configuring any of those features (saving credentials errors without it); must be identical on `api` and `worker`. Treat it like a database password — losing or changing it orphans every stored credential (see the backup caveat below) |
+| `ALLOW_PRIVATE_IMPORT_EXPORT_DESTINATIONS` | `true` | Whether LangFuse and LangSmith import base URLs and S3 export endpoints may be private or reserved addresses (loopback, private ranges, link-local including the cloud metadata address `169.254.169.254`). Keep `true` to import from or export to services on your own network, such as the bundled MinIO. Set `false` when the people who configure projects must not reach the host's network: the API then refuses such URLs when they are saved, and the worker refuses every connection to such an address. Any value other than `true` or `false` stops the API and worker at startup; set it identically on both. Webhooks and OTLP forwards refuse these addresses regardless |
 | `METRICS_TOKEN` | unset | Enables Prometheus metrics. On the **api**, `GET /metrics` is disabled entirely (404) until this is set, then requires `Authorization: Bearer <token>`. On the **worker**, gates the worker's own metrics listener |
 | `IRONSIDE_RUBRIST_URL` | unset | Optional Rubrist web base URL (API only), such as `https://rubrist.example.com`. When set, each trace view shows an **Open in Rubrist** link; unset leaves the viewer unchanged. Must be an absolute `http(s)` URL without credentials, query, or fragment. The web app reads it at runtime, so no image rebuild is needed. Link shapes: [`spec/evaluator-integration-v1.md`](../spec/evaluator-integration-v1.md#viewer-deep-links) |
 | `METRICS_PORT` | `9464` | Port for the worker's dedicated `/metrics` listener (the worker has no other HTTP surface) |
@@ -235,6 +236,18 @@ on boot. Then verify health, owner sign-in, ingest, query, queue recovery, and
 scheduled work. Concurrent starts are safe, in-flight queue jobs survive
 ordinary worker restarts, and durable pending-ingest intents reconstruct lost
 Redis jobs.
+
+**After 0.4.1: private import and export destinations.** The next release
+adds `ALLOW_PRIVATE_IMPORT_EXPORT_DESTINATIONS` (see
+[Configuration](#configuration)). Unset, it is `true` and nothing changes:
+imports and exports reach private addresses as before. Set to `false`, imports
+and exports at a private or reserved address fail each run with
+`destination URL resolves to a non-public address`, and the API refuses new
+ones with 400. Existing import sources and exports are not changed: one that
+points at a private address keeps failing until you delete it and create it
+again with a public URL. Import requests made with the setting `false` follow
+redirects only to public addresses and ignore `HTTP_PROXY`, `HTTPS_PROXY` and
+`NODE_USE_ENV_PROXY`.
 
 **0.4.0 to 0.4.1** needs only the version change: there are no new migrations
 and the Compose files are unchanged. OTLP traces stored before the update keep

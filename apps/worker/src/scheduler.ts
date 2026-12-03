@@ -12,6 +12,7 @@ import {
 import { DEFAULT_TRACE_QUIET_PERIOD_SECONDS, decryptSecret } from "@ironside/shared";
 import type { Pool } from "pg";
 import { runExport } from "./exporters/export-runner.js";
+import { publicFetch } from "./lib/ssrf-guard.js";
 import { forwardOtlpTraces } from "./forwarders/otlp-forwarder.js";
 import { runLangfuseImport } from "./importers/langfuse-importer.js";
 import { runLangsmithImport } from "./importers/langsmith-importer.js";
@@ -28,6 +29,13 @@ export interface SchedulerOptions {
   clickhouse: ClickHouseClient;
   /** Platform-default ClickHouse retention window in days, passed straight through to runRetention. */
   defaultRetentionDays: number;
+  /**
+   * ALLOW_PRIVATE_IMPORT_EXPORT_DESTINATIONS: whether imports and exports may
+   * reach private and reserved addresses. When false, the importers fetch
+   * through publicFetch and exports connect through guarded agents. Webhooks
+   * and OTLP forwards refuse those addresses either way.
+   */
+  allowPrivateImportExportDestinations: boolean;
   /** Platform default used when projects.trace_quiet_period_seconds is null. */
   defaultTraceQuietPeriodSeconds?: number;
   /** How often each subsystem is polled for due work, in ms. */
@@ -77,6 +85,9 @@ export function startScheduler(options: SchedulerOptions): Scheduler {
   const onRunOutcome = options.onRunOutcome ?? (() => undefined);
   const defaultTraceQuietPeriodSeconds =
     options.defaultTraceQuietPeriodSeconds ?? DEFAULT_TRACE_QUIET_PERIOD_SECONDS;
+  const allowPrivateDestinations = options.allowPrivateImportExportDestinations;
+  // Allowed, the importers keep the global fetch they have always used.
+  const importFetch = allowPrivateDestinations ? undefined : publicFetch;
 
   async function traceQuietPeriodSeconds(projectId: string): Promise<number> {
     const project = await getProject(options.pool, projectId);
@@ -104,7 +115,8 @@ export function startScheduler(options: SchedulerOptions): Scheduler {
           clickhouse: options.clickhouse,
           config,
           destinationSecretAccessKey: secret,
-          traceQuietPeriodSeconds: await traceQuietPeriodSeconds(config.projectId)
+          traceQuietPeriodSeconds: await traceQuietPeriodSeconds(config.projectId),
+          allowPrivateDestinations
         });
         onRunOutcome("export", "success");
       } catch (error) {
@@ -237,7 +249,8 @@ export function startScheduler(options: SchedulerOptions): Scheduler {
             client: {
               baseUrl: credentials.baseUrl,
               publicKey: credentials.publicKey,
-              secretKey: credentials.secretKey
+              secretKey: credentials.secretKey,
+              ...(importFetch && { fetchImpl: importFetch })
             },
             onEnvironmentRegistryOverflow: (count) =>
               options.onEnvironmentRegistryOverflow?.("live", count),
@@ -254,7 +267,11 @@ export function startScheduler(options: SchedulerOptions): Scheduler {
             pool: options.pool,
             clickhouse: options.clickhouse,
             projectId: source.projectId,
-            client: { apiKey: credentials.apiKey, ...(credentials.baseUrl && { baseUrl: credentials.baseUrl }) },
+            client: {
+              apiKey: credentials.apiKey,
+              ...(credentials.baseUrl && { baseUrl: credentials.baseUrl }),
+              ...(importFetch && { fetchImpl: importFetch })
+            },
             sessionIds: credentials.sessionIds,
             onInvalidTrace: (traceId, error) =>
               onError(`import:langsmith:${traceId}`, error)

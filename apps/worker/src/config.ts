@@ -1,5 +1,5 @@
 import type { StorageConfig } from "@ironside/storage";
-import { DEFAULT_TRACE_QUIET_PERIOD_SECONDS } from "@ironside/shared";
+import { allowPrivateImportExportDestinations, DEFAULT_TRACE_QUIET_PERIOD_SECONDS } from "@ironside/shared";
 
 export interface Config {
   databaseUrl: string;
@@ -15,6 +15,8 @@ export interface Config {
   defaultRetentionDays: number;
   /** Platform-default inactivity window before a trace is settled for automated consumers. */
   defaultTraceQuietPeriodSeconds: number;
+  /** ALLOW_PRIVATE_IMPORT_EXPORT_DESTINATIONS: whether imports and exports may reach private addresses (default true). */
+  allowPrivateImportExportDestinations: boolean;
   /** How often the scheduler polls for due exports/forwards/webhooks, in ms. */
   schedulerTickIntervalMs: number;
   /** How often the scheduler runs the global retention sweep, in ms. */
@@ -58,6 +60,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     defaultRetentionDays: Number(env.DEFAULT_RETENTION_DAYS ?? 90),
     defaultTraceQuietPeriodSeconds: Number(
       env.DEFAULT_TRACE_QUIET_PERIOD_SECONDS ?? DEFAULT_TRACE_QUIET_PERIOD_SECONDS
+    ),
+    allowPrivateImportExportDestinations: allowPrivateImportExportDestinations(
+      env.ALLOW_PRIVATE_IMPORT_EXPORT_DESTINATIONS
     ),
     schedulerTickIntervalMs: Number(env.SCHEDULER_TICK_INTERVAL_MS ?? 30_000),
     retentionIntervalMs: Number(env.RETENTION_INTERVAL_MS ?? 6 * 60 * 60 * 1000),

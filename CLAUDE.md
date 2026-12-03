@@ -69,10 +69,13 @@ services, say which tests you did not run.
   (`/api/v1/projects`) sit outside a project.
 - **Outbound calls to user-given URLs go through
   [`apps/worker/src/lib/ssrf-guard.ts`](./apps/worker/src/lib/ssrf-guard.ts).**
-  Webhooks and OTLP forwards use it, and so must any new destination a
+  Webhooks and OTLP forwards always use it, and so must any new destination a
   customer can set. S3 export endpoints and the LangFuse and LangSmith import
-  base URLs are exempt today, as that file explains, because they often point
-  at private self-hosted services. A new exemption needs its reason in the
-  spec.
+  base URLs use it when `ALLOW_PRIVATE_IMPORT_EXPORT_DESTINATIONS=false`, as
+  managed instances set it; the default allows private addresses, because
+  self-hosted installs often point them at their own network. The address
+  rules live in `packages/shared/src/address-guard.ts`, which the API uses to
+  refuse such URLs when they are saved. A new exemption needs its reason in
+  the spec.
 - **Never commit** `.env` files, credentials, real trace payloads, build
   output, or customer data. Use synthetic fixtures.
