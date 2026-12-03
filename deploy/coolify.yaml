@@ -166,9 +166,10 @@ services:
 
   redis:
     image: redis:7.4.7-alpine
-    # maxmemory is 80% of the container's memory limit, read from its cgroup,
-    # so a full Redis refuses writes instead of being killed. noeviction keeps
-    # it from dropping queued jobs to make room.
+    # maxmemory is 60% of the container's memory limit, read from its cgroup,
+    # so a full Redis refuses writes instead of being killed. The rest is room
+    # for fragmentation and the fork that rewrites the append-only file.
+    # noeviction keeps it from dropping queued jobs to make room.
     command:
       - sh
       - -c
@@ -176,7 +177,7 @@ services:
         limit=$$(cat /sys/fs/cgroup/memory.max 2>/dev/null || cat /sys/fs/cgroup/memory/memory.limit_in_bytes 2>/dev/null)
         case "$$limit" in
           "" | *[!0-9]*) set -- ;;
-          *) set -- --maxmemory "$$((limit / 10 * 8))" ;;
+          *) set -- --maxmemory "$$((limit / 10 * 6))" ;;
         esac
         exec redis-server --appendonly yes --maxmemory-policy noeviction --requirepass "$${REDIS_PASSWORD}" "$$@"
     environment:
@@ -212,7 +213,6 @@ services:
       interval: 5s
       timeout: 5s
       retries: 20
-
     deploy:
       resources:
         limits:

@@ -83,8 +83,11 @@ being killed:
   fails with `MEMORY_LIMIT_EXCEEDED`. The worker's lifecycle and retention
   jobs allow themselves 512 MiB each, so keep
   `IRONSIDE_CLICKHOUSE_MEMORY_LIMIT` at `2g` or more.
-- Redis uses at most 80% of its memory limit. When full it refuses new queue
-  jobs rather than dropping queued ones.
+- Redis keeps its data under 60% of its memory limit. The rest is room for
+  fragmentation and for rewriting its append-only file. When full it never
+  drops queued jobs, but it refuses every write until it has room. That
+  stops new queue jobs, and also owner sign-in, rate-limited API requests,
+  machine-credential checks not yet cached, and credential revocation.
 
 When an instance grows, raise these first:
 

@@ -1,9 +1,8 @@
 import { readFile } from "node:fs/promises";
 import { describe, expect, it } from "vitest";
+import { composeService, composeServiceNames, yamlBlock } from "./support/compose.js";
 
 const read = (path: string) => readFile(new URL(`../../../${path}`, import.meta.url), "utf8");
-// A top-level service's block, up to the next key that opens a block at the same indent.
-const service = (compose: string, name: string) => compose.split(`\n  ${name}:\n`)[1]?.split(/\n  [a-z]+:\n/)[0];
 
 // The small-instance defaults documented in docs/coolify.md.
 const LIMITS = {
@@ -15,43 +14,63 @@ const LIMITS = {
   redis: ["256m", "0.25"],
   minio: ["512m", "0.5"]
 } as const;
+type Container = keyof typeof LIMITS;
+const isContainer = (name: string): name is Container => Object.hasOwn(LIMITS, name);
+
+const limitsBlock = (name: Container) => {
+  const [memory, cpus] = LIMITS[name];
+  const variable = `IRONSIDE_${name.toUpperCase()}`;
+  return [
+    "    deploy:",
+    "      resources:",
+    "        limits:",
+    `          memory: \${${variable}_MEMORY_LIMIT:-${memory}}`,
+    `          cpus: \${${variable}_CPU_LIMIT:-${cpus}}`
+  ].join("\n");
+};
+
+// Every service whose own block lacks its limits from its variables and documented defaults.
+const unlimited = (compose: string) =>
+  composeServiceNames(compose).filter(
+    (name) => !isContainer(name) || !composeService(compose, name)?.includes(limitsBlock(name))
+  );
 
 describe("Coolify container resource limits", () => {
   it("limits every container's memory and CPU through a variable with a default", async () => {
     const compose = await read("deploy/coolify.yaml");
-    const services = compose.split("\nservices:\n")[1]?.split(/\n[a-z]/)[0] ?? "";
-    // A new container must get limits too.
-    expect([...services.matchAll(/^ {2}([a-z]+):$/gm)].map((match) => match[1]).sort()).toEqual(
-      Object.keys(LIMITS).sort()
-    );
 
-    for (const [name, [memory, cpus]] of Object.entries(LIMITS)) {
-      const variable = `IRONSIDE_${name.toUpperCase()}`;
-      expect(service(compose, name), name).toContain(
-        [
-          "    deploy:",
-          "      resources:",
-          "        limits:",
-          `          memory: \${${variable}_MEMORY_LIMIT:-${memory}}`,
-          `          cpus: \${${variable}_CPU_LIMIT:-${cpus}}`
-        ].join("\n")
-      );
-    }
+    expect(composeServiceNames(compose).sort()).toEqual(Object.keys(LIMITS).sort());
+    expect(unlimited(compose)).toEqual([]);
+  });
+
+  it("reports a new container without limits, whatever its name, and limits outside their container", async () => {
+    const compose = await read("deploy/coolify.yaml");
+
+    const sidecars = ["otel-collector", "clickhouse_keeper", "minio2"];
+    const withSidecars = compose.replace(
+      "\nvolumes:\n",
+      `\n${sidecars.map((name) => `  ${name}:\n    image: example\n`).join("\n")}\nvolumes:\n`
+    );
+    expect(unlimited(withSidecars)).toEqual(sidecars);
+
+    // minio is the last service, so its block must end at the next top-level key.
+    const minio = `${limitsBlock("minio")}\n`;
+    expect(compose).toContain(minio);
+    expect(unlimited(`${compose.replace(minio, "")}${minio}`)).toEqual(["minio"]);
   });
 
   it("keeps ClickHouse and Redis below their container's memory limit", async () => {
     const compose = await read("deploy/coolify.yaml");
 
-    expect(service(compose, "clickhouse")).toContain(
+    expect(composeService(compose, "clickhouse")).toContain(
       "      - source: ironside_clickhouse_memory\n        target: /etc/clickhouse-server/config.d/memory.xml"
     );
-    const configs = compose.split("\nconfigs:\n")[1] ?? "";
-    expect(service(configs, "ironside_clickhouse_memory")).toContain(
+    expect(yamlBlock(yamlBlock(compose, "configs") ?? "", "ironside_clickhouse_memory", 2)).toContain(
       "<max_server_memory_usage_to_ram_ratio>0.8</max_server_memory_usage_to_ram_ratio>"
     );
 
-    const redis = service(compose, "redis");
-    expect(redis).toContain('set -- --maxmemory "$$((limit / 10 * 8))"');
+    const redis = composeService(compose, "redis");
+    expect(redis).toContain('set -- --maxmemory "$$((limit / 10 * 6))"');
     expect(redis).toContain("--maxmemory-policy noeviction");
     expect(redis).toContain('"$$@"');
   });
