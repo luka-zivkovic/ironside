@@ -511,7 +511,7 @@ and recover an instance that was lost. Prove it with copies of the internal
 test instance, at least once a quarter and after any change to these steps.
 Restore a customer's copy only to recover that customer's instance. After a
 break-in, follow [Recover from a break-in](#recover-from-a-break-in), which
-changes steps 1, 3, 5 and 7.
+changes steps 1, 3, 4, 5 and 7.
 
 Save these commands as `/usr/local/sbin/ironside-restore` on each server,
 owned by root and executable:
@@ -678,9 +678,11 @@ time the provider stores with each file does.
    `--rewind` shows each file as it was at `AT`, by its stored write time,
    and leaves out every file written after `AT`, whatever stamp its name
    holds. Choose the newest copy listed with both its `postgres.dump` and its
-   `clickhouse/` files, by the times `mc` prints. If none is listed, every
-   copy from before the break-in has expired, and each one left may carry
-   it: restore none of them, and tell the customer.
+   `clickhouse/` files, all written well before `AT` by the times `mc`
+   prints: a backup that was uploading at `AT` lists only part of its
+   `clickhouse/` files. If none is listed, every copy from before the
+   break-in has expired, and each one left may carry it: restore none of
+   them, and tell the customer.
 4. Restore that copy ([Restore an instance](#restore-an-instance)) with
    these changes:
    - Step 1: create the new Service on another server
@@ -690,31 +692,64 @@ time the provider stores with each file does.
      could read: keep the one Coolify generates, and record it instead.
    - Step 3: run `ironside-restore "$NEW" <copy> "$AT"`, so every file is read
      as it was at `AT`. A copy written after `AT` has no file then, and the
-     restore stops before it drops anything.
+     restore stops before it drops anything. If it fails at `RESTORE`, run
+     it again with the next older copy.
+   - Step 4: instead of turning off the scheduled rules, revoke every owner
+     session and machine credential in the copy, and lock the owner
+     password, before `api` starts. Their tokens and the password are
+     checked against hashes in Postgres, so any the attacker captured on the
+     old server would work again on the new one.
+
+     ```sh
+     echo "update owner_sessions set revoked_at = now() where revoked_at is null; update machine_credentials set revoked_at = now(), revoked_by_username = 'operator' where revoked_at is null; update owner_principals set password_hash = 'locked', updated_at = now();" |
+       docker exec -i "postgres-$NEW" sh -c 'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
+     ```
+
+     No password matches `locked`, so nobody can sign in until the customer
+     claims owner recovery (step 6 below). The customer's SDKs and
+     integrations are refused until they have new machine credentials.
    - Step 5: copy the raw log as it was at `AT` with `--rewind "$AT"`, as
      that step shows, instead of mirroring it.
    - Step 7: put the crontab lines back only after step 5 below.
-5. With the provider account, delete every version written after `AT` under
-   the instance's `daily/<slug>/`, `weekly/<slug>/` and `pre-update/<slug>/`.
+5. With the provider account's key in `mc`'s `provider` alias, delete every
+   version written after `AT` under the instance's `daily/<slug>/`,
+   `weekly/<slug>/` and `pre-update/<slug>/`.
    `mc ls --versions --recursive` prints each version's write time and id;
-   delete one with `mc rm --version-id <id> offsite/ironside-backups/<key>`.
-   That removes the copies the attacker wrote or changed, so no later restore
-   can choose one, and the weekly check stops listing their keys. The raw
-   copy needs nothing: the next backup mirrors the restored raw log over it.
+   delete one with `mc rm --version-id <id> provider/ironside-backups/<key>`.
+   The operator's `offsite` key cannot delete versions. That removes the
+   copies the attacker wrote or changed, so no later restore can choose one,
+   and the weekly check stops listing their keys. The raw copy needs
+   nothing: the next backup mirrors the restored raw log over it.
 6. Replace everything the attacker could read on the server, or capture
-   there, where Coolify's proxy decrypted every request:
+   there, where Coolify's proxy decrypted every request. Start with the
+   certificates, because the rest reaches the customer through them:
+   - The domain's TLS certificates. The old server's proxy held their keys,
+     and while the domain pointed at it the attacker could have more
+     issued. Search the domain on `crt.sh` and revoke every unexpired
+     certificate issued before you pointed the domain at the new server,
+     with reason `keyCompromise`. From your own machine, prove control of
+     the domain with
+     `certbot certonly --manual --preferred-challenges dns -d <domain>`,
+     delete the certificate that issues, then run
+     `certbot revoke --cert-path <certificate from crt.sh> --reason keyCompromise`
+     for each. The new server's proxy has its own ACME account and key, and
+     issues a certificate with a new key: never copy the old server's
+     `/data/coolify/proxy/` to it.
+   - The owner password, locked in step 4. Run
+     `docker exec "api-$NEW" node apps/api/dist/src/scripts/owner-recovery.js`
+     and send the customer the code and the `/recover` link it prints. The
+     code works until the `Expires` time it prints, 15 minutes after it was
+     issued; if the customer misses it, run the script again. Recovery sets
+     a new password and signs out every session.
+   - Machine credentials, revoked in step 4. Once the customer has claimed
+     recovery, ask them to issue a new one for each SDK and integration and
+     set it there.
    - Export, forward, webhook and import-source credentials. The new
      encryption secret cannot read them, so their scheduled runs fail with a
      decryption error. Ask the customer to make new credentials at each
      provider and revoke the old ones, then delete and recreate each export,
      forward, webhook and import source with the new ones. A recreated webhook
      gets a new signing secret.
-   - Machine credentials. Ask the customer to issue a new one for each and
-     revoke every old one.
-   - The owner password. Run
-     `docker exec "api-$NEW" node apps/api/dist/src/scripts/owner-recovery.js`
-     and send the customer the code and the `/recover` link it prints.
-     Recovery sets a new password and signs out every session.
 
 ## Local validation
 

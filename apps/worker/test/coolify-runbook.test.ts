@@ -19,6 +19,20 @@ const section = (docs: string, heading: string, level = 2) => {
   return docs.slice(start, end === -1 ? undefined : start + 1 + end);
 };
 
+/** Every Postgres migration, in order, as one text. */
+const migrationSql = async () => {
+  const migrations = new URL("packages/db/migrations/", root);
+  const files = (await readdir(migrations)).filter((file) => file.endsWith(".sql")).sort();
+  return (await Promise.all(files.map((file) => readFile(new URL(file, migrations), "utf8")))).join("\n");
+};
+
+/** Each `create table` in the migrations, as its name and its body. */
+const createdTables = (sql: string) =>
+  [...sql.matchAll(/create table (?:if not exists )?(\w+) \(([\s\S]*?)\n\);/gi)].map(([, name = "", body = ""]) => ({
+    name: name.toLowerCase(),
+    body
+  }));
+
 /** The managed-instance runbook: rollout, backup and restore. */
 const runbook = async () => {
   const docs = await read("docs/coolify.md");
@@ -165,7 +179,7 @@ describe("Managed-instance runbook in docs/coolify.md", () => {
     // The off-server bucket is the same in both scripts and every step.
     const assigned = [...docs.matchAll(/^BUCKET=(\S+)/gm)].map((match) => match[1]);
     expect(assigned.length).toBe(2);
-    const literal = [...docs.matchAll(/\boffsite\/([^\s/"']+)/g)].map((match) => match[1]).filter((name) => name !== "$BUCKET");
+    const literal = [...docs.matchAll(/\b(?:offsite|provider)\/([^\s/"']+)/g)].map((match) => match[1]).filter((name) => name !== "$BUCKET");
     expect(literal.length).toBeGreaterThanOrEqual(3);
     expect(new Set([...assigned, ...literal]).size).toBe(1);
   });
@@ -189,17 +203,14 @@ describe("Managed-instance runbook in docs/coolify.md", () => {
   });
 
   it("turns off every scheduled rule in a proof restore before the worker starts", async () => {
-    const docs = await runbook();
-    const migrations = new URL("packages/db/migrations/", root);
-    const files = (await readdir(migrations)).filter((file) => file.endsWith(".sql")).sort();
-    const sql = (await Promise.all(files.map((file) => readFile(new URL(file, migrations), "utf8")))).join("\n");
+    const [docs, sql] = await Promise.all([runbook(), migrationSql()]);
 
     // Tables the scheduler claims work from: those with a next_run_at column,
     // whether created with it or given it by any clause of an alter table.
     const scheduled = new Set([
-      ...[...sql.matchAll(/create table (?:if not exists )?(\w+) \(([\s\S]*?)\n\);/gi)]
-        .filter(([, , body = ""]) => /\bnext_run_at\b/i.test(body))
-        .map((match) => match[1]?.toLowerCase()),
+      ...createdTables(sql)
+        .filter(({ body }) => /\bnext_run_at\b/i.test(body))
+        .map(({ name }) => name),
       ...[...sql.matchAll(/alter table (?:if exists )?(\w+)([^;]*);/gi)]
         .filter(([, , body = ""]) => /\badd column (?:if not exists )?next_run_at\b/i.test(body))
         .map((match) => match[1]?.toLowerCase())
@@ -288,7 +299,7 @@ describe("Managed-instance runbook in docs/coolify.md", () => {
     const kinds = backupKinds(docs);
     expect(kinds).toEqual(["daily", "weekly", "pre-update"]);
 
-    const check = /mc ls --versions --recursive offsite\/ironside-backups\/ \|[^`]*?grep -E '([^']+)' \| sort \| uniq -d/.exec(docs);
+    const check = /mc ls --versions --recursive offsite\/ironside-backups\/ \|[^`]*?grep -E '([^']+)' \| sort \| uniq -d\n\s*```/.exec(docs);
     expect(check).not.toBeNull();
     const listed = new RegExp(check?.[1] ?? "$^");
     for (const kind of kinds ?? []) expect(listed.test(`${kind}/acme/20261201T033000Z/postgres.dump`)).toBe(true);
@@ -305,8 +316,9 @@ describe("Managed-instance runbook in docs/coolify.md", () => {
 
   it("prints exactly the overwritten dated files and raw event objects from mc's version listing", async () => {
     const docs = await runbook();
-    const pipeline = /mc ls --versions --recursive offsite\/ironside-backups\/ \|[^`]*?\| uniq -d/.exec(docs)?.[0];
-    expect(pipeline).toBeDefined();
+    // Everything from mc to the end of its code block.
+    const pipeline = /mc ls --versions --recursive offsite\/ironside-backups\/ \|[^`]*/.exec(docs)?.[0];
+    expect(pipeline).toContain("| uniq -d");
 
     const raw = (batch: string) => `raw/acme/${rawObjectKey("proj_1", new Date("2026-12-01T00:00:00Z"), batch)}`;
     // Lines as `mc ls --versions --recursive` prints them: newest version first.
@@ -356,6 +368,10 @@ describe("Managed-instance runbook in docs/coolify.md", () => {
     // write times, under every prefix the backup writes.
     const listing = /for KIND in ([a-z -]+); do\n\s+mc ls --recursive --rewind "\$AT" "offsite\/ironside-backups\/\$KIND\/<slug>\/"\n\s+done/.exec(recovery);
     expect(listing?.[1]?.split(" ")).toEqual(kinds);
+    // With no copy from before it left, nothing is restored.
+    expect(step(recovery, 3)).toContain(
+      "If none is listed, every copy from before the break-in has expired, and each one left may carry it: restore none of them, and tell the customer."
+    );
 
     // The restore reads every file of the copy as it was then.
     expect(recovery).toContain('`ironside-restore "$NEW" <copy> "$AT"`');
@@ -372,6 +388,14 @@ describe("Managed-instance runbook in docs/coolify.md", () => {
     const cleanup = step(recovery, 5);
     expect(cleanup).toContain("delete every version written after `AT`");
     expect(prefixes(cleanup).filter((path) => path.endsWith("/<slug>/")).map((path) => path.replace(/\/<slug>\/$/, ""))).toEqual(kinds);
+    // The backup job starts again only after the cleanup, which would otherwise
+    // delete the new server's first copies.
+    expect(step(recovery, 4)).toContain("- Step 7: put the crontab lines back only after step 5 below.");
+    // Only the provider account deletes versions: the operator's offsite key
+    // only lists and reads.
+    expect(cleanup).toContain("mc rm --version-id <id> provider/ironside-backups/<key>");
+    const removals = [...`${docs}\n${drills}`.matchAll(/\bmc rm [^`\n]*/g)].map((match) => match[0]);
+    expect(removals.filter((command) => !command.includes(" provider/"))).toEqual([]);
 
     // The recovered instance gets a new encryption secret and a new owner password.
     expect(prose(recovery)).toContain("Do not set `SERVICE_HEX_64_ENCRYPTION` to the recorded value");
@@ -383,8 +407,80 @@ describe("Managed-instance runbook in docs/coolify.md", () => {
     const unlinked = [
       ...blocks(docs.replace(recovery, "")).filter((block) => !block.includes("](#recover-from-a-break-in)")),
       ...blocks(drills).filter((block) => !block.includes("](coolify.md#recover-from-a-break-in)"))
-    ].filter((block) => /break-in|broken into/i.test(block));
+    ].filter((block) => /break-in|broken into|compromis/i.test(block));
     expect(unlinked).toEqual([]);
+  });
+
+  it("locks out the copy's sessions, machine credentials and password before a recovered instance starts", async () => {
+    const [docs, sql, config, compose, ownerRecovery] = await Promise.all([
+      read("docs/coolify.md"),
+      migrationSql(),
+      read("apps/api/src/config.ts"),
+      read("deploy/coolify.yaml"),
+      read("apps/api/src/scripts/owner-recovery.ts")
+    ]);
+    const recovery = section(docs, "Recover from a break-in", 3);
+    const restore = section(docs, "Restore an instance", 3);
+    const restoreSteps = restore.slice(restore.indexOf("\n1. "));
+    const tables = createdTables(sql);
+
+    // The recovery changes restore step 4, which runs before step 7 starts api and worker.
+    expect(step(restoreSteps, 7)).toContain('docker start "api-$NEW" "worker-$NEW"');
+    const change = /- Step 4: (.*?)(?= - Step \d+: |$)/.exec(step(recovery, 4))?.[1] ?? "";
+    const run = /echo "((?:update [^;"]+; ?)+)" \| docker exec -i "postgres-\$NEW" sh -c 'psql -v ON_ERROR_STOP=1 /.exec(change);
+    expect(run).not.toBeNull();
+    const updates = new Map(
+      [...(run?.[1] ?? "").matchAll(/update (\w+) set ([^;]+?)(?: where ([^;]+))?;/g)].map(([, table, set, where]) => [table, { set, where }])
+    );
+
+    // Every table of tokens that can be revoked is revoked, with each column
+    // its revocation check requires.
+    const revocable = tables.filter(({ body }) => /^\s+token_hash\b/m.test(body) && /^\s+revoked_at\b/m.test(body));
+    expect(revocable.length).toBeGreaterThanOrEqual(2);
+    for (const { name, body } of revocable) {
+      const update = updates.get(name);
+      expect(update?.where, name).toBe("revoked_at is null");
+      expect(update?.set, name).toMatch(/^revoked_at = now\(\)/);
+      for (const [, column] of body.matchAll(/revoked_at is not null and (\w+) is not null/g)) {
+        expect(update?.set, name).toMatch(new RegExp(`\\b${column} = '[^']+'`));
+      }
+    }
+
+    // Every stored password becomes a value no password matches.
+    const { verifyOwnerPassword } = (await import(new URL("apps/api/src/lib/passwords.ts", root).href)) as {
+      verifyOwnerPassword: (password: string, encoded: string) => Promise<boolean>;
+    };
+    const passwords = tables.filter(({ body }) => /^\s+password_hash\b/m.test(body));
+    expect(passwords.length).toBeGreaterThanOrEqual(1);
+    for (const { name } of passwords) {
+      const update = updates.get(name);
+      expect(update?.where, name).toBeUndefined();
+      const locked = /\bpassword_hash = '([^']*)'/.exec(update?.set ?? "")?.[1];
+      expect(locked, name).toBeDefined();
+      for (const password of [locked ?? "", "", "correct horse battery staple"]) {
+        expect(await verifyOwnerPassword(password, locked ?? "")).toBe(false);
+      }
+    }
+
+    // The old certificates are revoked before owner recovery and new machine
+    // credentials reach the customer through the domain.
+    const replace = step(recovery, 6);
+    const order = positions(replace, [
+      "- The domain's TLS certificates.",
+      "certbot revoke --cert-path <certificate from crt.sh> --reason keyCompromise",
+      "- The owner password, locked in step 4.",
+      'docker exec "api-$NEW" node apps/api/dist/src/scripts/owner-recovery.js',
+      "- Machine credentials, revoked in step 4. Once the customer has claimed recovery,",
+      "- Export, forward, webhook and import-source credentials."
+    ]);
+    expect(order).toEqual(ascending(order));
+
+    // The recovery code lasts as long as the doc says on a Coolify instance.
+    const minutes = /env\.AUTH_CHALLENGE_TTL_SECONDS,\s+(\d+) \* 60,/.exec(config)?.[1];
+    expect(minutes).toBeDefined();
+    expect(compose).not.toContain("AUTH_CHALLENGE_TTL_SECONDS");
+    expect(replace).toContain(`The code works until the \`Expires\` time it prints, ${minutes} minutes after it was issued;`);
+    expect(ownerRecovery).toContain("console.log(`Expires: ");
   });
 
   it("links only to sections that exist", async () => {

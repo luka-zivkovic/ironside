@@ -71,12 +71,17 @@ Follows [Back up a managed instance](coolify.md#back-up-a-managed-instance).
    the recovery's list shows the copy you overwrote and not the `pre-update`
    copy. Before restoring, run `ironside-restore` with the `pre-update` copy
    and `"$AT"`, and check that it fails before it stops `api` and `worker`.
-   Then restore the copy you overwrote with `"$AT"`, and compare the counts.
-   Check that the restore key cannot read another slug's prefixes, and that
+   Then restore the copy you overwrote with `"$AT"`. Run both forms of
+   restore step 4: turn off the scheduled rules, as a proof does, and lock
+   out the copy's sessions, credentials and password, as the recovery does.
+   After `api` starts, check that the test instance's owner password and
+   its ingest credential are refused, claim owner recovery, sign in with
+   the new password, and compare the counts. Check that the restore key
+   cannot read another slug's prefixes, and that
    `/root/ironside-restore.env` is gone afterwards.
-6. Delete the versions written after `AT`, as step 5 of the recovery says,
-   and check that step 3 of the weekly check prints nothing again. Otherwise
-   it prints the overwrite for 14 days.
+6. With the provider account, delete the versions written after `AT`, as
+   step 5 of the recovery says, and check that step 3 of the weekly check
+   prints nothing again. Otherwise it prints the overwrite for 14 days.
 
 ### 3. Managed instances: roll out a release
 
