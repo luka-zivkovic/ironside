@@ -194,6 +194,8 @@ tag edit.
 Take Postgres, ClickHouse, and MinIO backups first. Then change the single
 `IRONSIDE_VERSION` so API, worker, and web move together; pending migrations
 apply when they start. Verify health and the primary ingest/read paths.
+Managed instances follow
+[Roll out a release to managed instances](#roll-out-a-release-to-managed-instances).
 
 The release after 0.4.1 adds the [resource limits](#resource-limits). Only
 that release's `deploy/coolify.yaml` sets them, so a Service saved from an
@@ -240,27 +242,236 @@ silently combine a new app, a schema migration, and changed dependencies.
 Downgrades are not supported: an older release refuses to start on a schema a
 newer release migrated. To go back, restore the pre-update backups.
 
-## Backup coverage
+## Roll out a release to managed instances
 
-The template exposes standard database environment names, allowing Coolify to
-schedule engine-aware backups for the Postgres and ClickHouse components.
-Store copies off-host and test restores into a disposable Service.
+**Status:** decided, not yet run against a real server.
 
-Coolify's database backup does not protect the MinIO or Redis volumes:
+A release reaches managed instances by hand, through Coolify's UI, one
+instance at a time. `deploy/coolify-provision.ts` refuses to change an
+existing Service; a script that takes over these steps is a separate issue.
 
-- MinIO contains the raw event log and durable pending-ingest intents. Prefer
-  external S3 with bucket versioning/replication, or schedule and test a MinIO
-  mirror to independent storage.
-- Redis is recoverable queue/cache state; the worker reconstructs accepted
-  pending ingest from object storage. Its volume improves ordinary restart
-  continuity but is not the source-of-truth backup.
+Update the internal test instance first, and wait a day before the first
+customer instance. Then update each customer instance in turn, only after
+the one before it passed its check. Stop the rollout at the first instance
+that fails: the instances not yet updated stay on the old version.
+
+For each instance:
+
+1. Read the release note. Take `deploy/coolify.yaml` from the release tag if
+   the note lists a Compose change.
+2. Take a backup with `ironside-backup <slug> <uuid> pre-update`
+   ([Back up a managed instance](#back-up-a-managed-instance)). Note the
+   Service's current `IRONSIDE_VERSION` and copy its current Compose text out
+   of Coolify, so you can go back to them.
+3. Change `IRONSIDE_VERSION`, and the Compose text if step 1 says so, and
+   redeploy.
+4. Check it, within 15 minutes of the redeploy:
+   - Coolify shows every container running and healthy.
+   - `curl -fsS https://<domain>/health` answers 200 with `"status":"ok"`.
+   - `docker inspect -f '{{.Config.Image}}' api-<uuid> worker-<uuid> web-<uuid>`
+     shows the new version on all three.
+   - The ingest queue is not stuck: run this twice, five minutes apart, and
+     check that `ironside_ingest_queue_failed` did not grow and
+     `ironside_ingest_queue_waiting` went down or stayed near zero.
+
+     ```sh
+     docker exec api-<uuid> node -e "fetch('http://127.0.0.1:8788/metrics',{headers:{authorization:'Bearer '+process.env.METRICS_TOKEN}}).then(r=>r.text()).then(console.log)" |
+       grep -E '^ironside_ingest_queue_(waiting|failed)'
+     ```
+
+   - On the internal test instance, also send a trace and open it in the web
+     app.
+
+To go back, restore the pre-update backup; Ironside does not support
+downgrades. Stop `api` and `worker`, restore Postgres and ClickHouse in the
+same Service with steps 4 and 5 of
+[Restore an instance](#restore-an-instance) using the `pre-update` copy, then
+set the old `IRONSIDE_VERSION` and Compose text and redeploy. MinIO needs no
+restore: the raw log only gains objects. Traces ingested between the update
+and the way back are lost from ClickHouse but stay in the raw log.
+
+## Back up a managed instance
+
+**Status:** decided and written down, not yet run against a real server.
+The first run is a [release drill](release-drills.md); fix this section
+wherever a step does not work as written.
+
+Every managed instance backs up Postgres, ClickHouse and MinIO once a day, to
+a bucket off the server. Redis is not backed up: it holds the queue and a
+cache, and the worker rebuilds accepted ingest from the pending-ingest intents
+in MinIO.
+
+### Why not Coolify's backups
+
+Coolify's scheduled backups cover a Postgres database inside a Service, but
+Coolify documents no ClickHouse backup inside a Service, cannot restore a
+ClickHouse backup at all, and does not back up MinIO. So managed instances do
+not use them. One job on the server backs up all three stores with the
+commands below, with one schedule, one destination and one way to restore.
+
+### Where the copies go
+
+Copies go to one S3-compatible bucket at a different provider from the
+Coolify servers, encrypted at rest by the provider, with versioning on. Only
+the operator can read it. Each server gets its own key, which can list, read,
+write and delete objects but not delete object versions, so a server that is
+broken into cannot destroy earlier copies. The provider, bucket and keys are
+in the operator's recovery record, not in this repository.
+
+| Prefix | Holds | Lifecycle rule |
+|---|---|---|
+| `daily/<slug>/<stamp>/` | Postgres dump and ClickHouse backup, Monday to Saturday | expire after 7 days |
+| `weekly/<slug>/<stamp>/` | the same, on Sunday | expire after 28 days |
+| `pre-update/<slug>/<stamp>/` | the same, taken by hand before an update | expire after 28 days |
+| `raw/<slug>/` | a mirror of the instance's `ironside-raw` bucket | expire noncurrent versions after 30 days |
+
+The raw mirror follows the instance, including deletions by raw retention.
+A deleted object stays in the bucket as a noncurrent version for 30 days, so
+a mistaken deletion can be undone for that long, and data that retention
+deleted is gone from the backups after it.
+
+Keep a recovery record for each instance off the server too: its slug,
+domain, Service uuid, version, and the value of `SERVICE_HEX_64_ENCRYPTION`,
+which is the instance's `IRONSIDE_ENCRYPTION_SECRET`. Postgres holds
+destination and import-source credentials encrypted with it. A restore
+without the same secret leaves them unreadable, and each must be entered
+again.
+
+### Set up each server
+
+Write the bucket's key to `/etc/ironside-backup.env`, readable only by root:
+
+```
+MC_HOST_offsite=https://<access key>:<secret key>@<s3 endpoint host>
+```
+
+Save the commands below as `/usr/local/sbin/ironside-backup`, owned by root
+and executable. They use `mc` from the instance's own MinIO image, so the
+server needs nothing but Docker.
+
+```sh
+#!/bin/sh
+# ironside-backup <slug> <Service uuid> [daily|weekly|pre-update]
+set -eu
+SLUG=$1
+UUID=$2
+KIND=${3:-daily}
+BUCKET=ironside-backups                      # the off-server bucket
+STAMP=$(date -u +%Y%m%dT%H%M%SZ)
+DIR=/var/backups/ironside/$SLUG/$STAMP
+MC_IMAGE=$(docker inspect -f '{{.Config.Image}}' "minio-$UUID")
+run_mc() { docker run --rm --user 0 --env-file /etc/ironside-backup.env --entrypoint mc "$@"; }
+mkdir -p "$DIR"
+trap 'rm -rf "$DIR"' EXIT
+
+# Postgres: a custom-format dump, taken while the instance runs.
+docker exec "postgres-$UUID" sh -c 'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" --format=custom' \
+  > "$DIR/postgres.dump"
+
+# ClickHouse: native BACKUP into the path the Compose file allows, then out of its volume.
+echo "BACKUP DATABASE ironside TO File('/var/lib/clickhouse/backups/$STAMP')" |
+  docker exec -i "clickhouse-$UUID" sh -c 'clickhouse-client --user "$CLICKHOUSE_USER" --password "$CLICKHOUSE_PASSWORD"'
+docker cp "clickhouse-$UUID:/var/lib/clickhouse/backups/$STAMP" "$DIR/clickhouse"
+docker exec "clickhouse-$UUID" rm -rf "/var/lib/clickhouse/backups/$STAMP"
+
+run_mc -v "$DIR:/backup:ro" "$MC_IMAGE" cp --recursive /backup/ "offsite/$BUCKET/$KIND/$SLUG/$STAMP/"
+
+# MinIO: mirror the raw bucket straight off the server, from inside the
+# instance's MinIO network namespace.
+MC_HOST_src="http://ironside:$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "minio-$UUID" |
+  sed -n 's/^MINIO_ROOT_PASSWORD=//p')@localhost:9000"
+export MC_HOST_src
+run_mc --network "container:minio-$UUID" -e MC_HOST_src "$MC_IMAGE" \
+  mirror --overwrite --remove src/ironside-raw "offsite/$BUCKET/raw/$SLUG/"
+
+echo "backed up $SLUG to $KIND/$SLUG/$STAMP"
+```
+
+Container names are `<compose service>-<Service uuid>`; the uuid is in the
+Service's Coolify URL, and the provisioning script prints it. Run it for each
+instance from root's crontab at a quiet hour, with `weekly` on Sundays:
+
+```sh
+30 3 * * 1-6 /usr/local/sbin/ironside-backup acme <uuid> daily
+30 3 * * 0   /usr/local/sbin/ironside-backup acme <uuid> weekly
+```
+
+The script stops at the first command that fails. Have cron mail its output
+to the operator, and check once a week that every instance has a copy from
+the day before. Writing it into the repository as a tested script is a
+separate issue.
+
+### Restore an instance
+
+The same steps restore a backup into a disposable Service to prove it works,
+and recover an instance that was lost. Restore a copy into a disposable
+Service at least once a quarter, and after any change to these steps.
+
+1. Create a new Service with the
+   [provisioning script](#create-a-managed-instance-with-the-script), on the
+   version the backup was taken with, such as `--slug acme-restore`. To
+   recover a lost instance instead, delete its old Service in Coolify, use
+   its slug and domain, then set
+   `SERVICE_HEX_64_ENCRYPTION` in the new Service to the value in the
+   recovery record and redeploy it. Below, `NEW` is the new Service's uuid.
+2. Download the copy to the server:
+
+   ```sh
+   DIR=/var/backups/ironside/restore && mkdir -p "$DIR"
+   MC_IMAGE=$(docker inspect -f '{{.Config.Image}}' "minio-$NEW")
+   docker run --rm --user 0 --env-file /etc/ironside-backup.env -v "$DIR:/backup" --entrypoint mc "$MC_IMAGE" \
+     cp --recursive "offsite/ironside-backups/daily/acme/<stamp>/" /backup/
+   ```
+
+3. Stop `api` and `worker`, so nothing writes while the data is replaced:
+   `docker stop "api-$NEW" "worker-$NEW"`. Coolify shows the Service as
+   unhealthy until step 7.
+4. Restore Postgres:
+
+   ```sh
+   docker exec -i "postgres-$NEW" sh -c 'pg_restore -U "$POSTGRES_USER" -d "$POSTGRES_DB" --clean --if-exists' \
+     < "$DIR/postgres.dump"
+   ```
+
+5. Restore ClickHouse. The new Service already created empty tables, so drop
+   the database first:
+
+   ```sh
+   docker cp "$DIR/clickhouse" "clickhouse-$NEW:/var/lib/clickhouse/backups/restore"
+   ch() { docker exec -i "clickhouse-$NEW" sh -c 'clickhouse-client --user "$CLICKHOUSE_USER" --password "$CLICKHOUSE_PASSWORD"'; }
+   echo "DROP DATABASE ironside SYNC" | ch
+   echo "RESTORE DATABASE ironside FROM File('/var/lib/clickhouse/backups/restore')" | ch
+   docker exec "clickhouse-$NEW" rm -rf /var/lib/clickhouse/backups/restore
+   ```
+
+6. Restore MinIO from the mirror, without `--remove`:
+
+   ```sh
+   export MC_HOST_dst="http://ironside:$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "minio-$NEW" |
+     sed -n 's/^MINIO_ROOT_PASSWORD=//p')@localhost:9000"
+   docker run --rm --user 0 --env-file /etc/ironside-backup.env -e MC_HOST_dst --network "container:minio-$NEW" \
+     --entrypoint mc "$MC_IMAGE" mirror "offsite/ironside-backups/raw/acme/" dst/ironside-raw
+   ```
+
+7. Start them again with `docker start "api-$NEW" "worker-$NEW"`, wait until
+   Coolify shows every container healthy, and delete `$DIR`.
+8. Compare the restored instance with the one backed up. On both, count the
+   rows and objects, taken from the source with no ingest running between
+   its count and its backup:
+
+   ```sh
+   echo "select (select count(*) from projects), (select count(*) from machine_credentials)" |
+     docker exec -i "postgres-$UUID" sh -c 'psql -At -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
+   echo "SELECT (SELECT count() FROM ironside.traces), (SELECT count() FROM ironside.observations), (SELECT count() FROM ironside.scores)" |
+     docker exec -i "clickhouse-$UUID" sh -c 'clickhouse-client --user "$CLICKHOUSE_USER" --password "$CLICKHOUSE_PASSWORD"'
+   ```
+
+   Then sign in on the restored domain with the source's owner password and
+   open a trace. The proof passes when every count matches and the trace
+   opens. Delete the disposable Service and its volumes in Coolify afterwards.
 
 Persistent volumes survive container recreation but are not backups. Do not
 rename or remove the four `ironside_*_data` mounts during an update.
-
-`IRONSIDE_ENCRYPTION_SECRET` decrypts destination/source credentials stored in
-Postgres. A database restore without the same secret leaves those credentials
-unreadable. Keep the secret in a separate recovery record, not only in Coolify.
 
 ## Local validation
 
