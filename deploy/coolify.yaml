@@ -35,6 +35,11 @@ services:
       interval: 10s
       timeout: 5s
       retries: 18
+    deploy:
+      resources:
+        limits:
+          memory: ${IRONSIDE_WEB_MEMORY_LIMIT:-128m}
+          cpus: ${IRONSIDE_WEB_CPU_LIMIT:-0.25}
 
   api:
     image: ghcr.io/luka-zivkovic/ironside-api:${IRONSIDE_VERSION:?}
@@ -65,6 +70,11 @@ services:
       interval: 10s
       timeout: 5s
       retries: 18
+    deploy:
+      resources:
+        limits:
+          memory: ${IRONSIDE_API_MEMORY_LIMIT:-512m}
+          cpus: ${IRONSIDE_API_CPU_LIMIT:-0.5}
 
   worker:
     image: ghcr.io/luka-zivkovic/ironside-worker:${IRONSIDE_VERSION:?}
@@ -97,6 +107,11 @@ services:
       interval: 30s
       timeout: 10s
       retries: 8
+    deploy:
+      resources:
+        limits:
+          memory: ${IRONSIDE_WORKER_MEMORY_LIMIT:-1g}
+          cpus: ${IRONSIDE_WORKER_CPU_LIMIT:-1}
 
   postgres:
     image: postgres:16.15-alpine
@@ -111,6 +126,11 @@ services:
       interval: 5s
       timeout: 5s
       retries: 20
+    deploy:
+      resources:
+        limits:
+          memory: ${IRONSIDE_POSTGRES_MEMORY_LIMIT:-512m}
+          cpus: ${IRONSIDE_POSTGRES_CPU_LIMIT:-0.5}
 
   clickhouse:
     image: clickhouse/clickhouse-server:25.3.14.14-alpine
@@ -123,6 +143,8 @@ services:
     configs:
       - source: ironside_clickhouse_backups
         target: /etc/clickhouse-server/config.d/backups.xml
+      - source: ironside_clickhouse_memory
+        target: /etc/clickhouse-server/config.d/memory.xml
     ulimits:
       nofile:
         soft: 262144
@@ -136,15 +158,28 @@ services:
       interval: 5s
       timeout: 5s
       retries: 30
+    deploy:
+      resources:
+        limits:
+          memory: ${IRONSIDE_CLICKHOUSE_MEMORY_LIMIT:-2g}
+          cpus: ${IRONSIDE_CLICKHOUSE_CPU_LIMIT:-1}
 
   redis:
     image: redis:7.4.7-alpine
+    # maxmemory is 60% of the container's memory limit, read from its cgroup,
+    # so a full Redis refuses writes instead of being killed. The rest is room
+    # for fragmentation and the fork that rewrites the append-only file.
+    # noeviction keeps it from dropping queued jobs to make room.
     command:
-      [
-        "sh",
-        "-c",
-        "exec redis-server --appendonly yes --requirepass \"$${REDIS_PASSWORD}\""
-      ]
+      - sh
+      - -c
+      - |
+        limit=$$(cat /sys/fs/cgroup/memory.max 2>/dev/null || cat /sys/fs/cgroup/memory/memory.limit_in_bytes 2>/dev/null)
+        case "$$limit" in
+          "" | *[!0-9]*) set -- ;;
+          *) set -- --maxmemory "$$((limit / 10 * 6))" ;;
+        esac
+        exec redis-server --appendonly yes --maxmemory-policy noeviction --requirepass "$${REDIS_PASSWORD}" "$$@"
     environment:
       REDIS_PASSWORD: ${SERVICE_PASSWORD_REDIS}
     volumes:
@@ -154,6 +189,11 @@ services:
       interval: 5s
       timeout: 5s
       retries: 20
+    deploy:
+      resources:
+        limits:
+          memory: ${IRONSIDE_REDIS_MEMORY_LIMIT:-256m}
+          cpus: ${IRONSIDE_REDIS_CPU_LIMIT:-0.25}
 
   minio:
     # MinIO no longer publishes public images, so this is Chainguard's build of
@@ -173,6 +213,11 @@ services:
       interval: 5s
       timeout: 5s
       retries: 20
+    deploy:
+      resources:
+        limits:
+          memory: ${IRONSIDE_MINIO_MEMORY_LIMIT:-512m}
+          cpus: ${IRONSIDE_MINIO_CPU_LIMIT:-0.5}
 
 volumes:
   ironside_postgres_data:
@@ -187,4 +232,12 @@ configs:
           <backups>
               <allowed_path>/var/lib/clickhouse/backups/</allowed_path>
           </backups>
+      </clickhouse>
+  ironside_clickhouse_memory:
+    # ClickHouse sizes itself from its container's memory limit. Using at most
+    # 80% of it, ClickHouse refuses a query that would go over rather than
+    # being killed by the kernel.
+    content: |
+      <clickhouse>
+          <max_server_memory_usage_to_ram_ratio>0.8</max_server_memory_usage_to_ram_ratio>
       </clickhouse>

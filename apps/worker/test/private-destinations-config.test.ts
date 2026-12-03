@@ -1,6 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { describe, expect, it } from "vitest";
 import { loadConfig } from "../src/config.js";
+import { composeService as service } from "./support/compose.js";
 
 // Whole lines, so a commented-out line does not count.
 const SETTING = /^ +ALLOW_PRIVATE_IMPORT_EXPORT_DESTINATIONS: \$\{ALLOW_PRIVATE_IMPORT_EXPORT_DESTINATIONS:-true\}$/m;
@@ -24,8 +25,6 @@ describe("private import and export destinations configuration", () => {
 
   it("passes the setting to both api and worker in every shipped Compose file, overridable without editing the file", async () => {
     const read = (path: string) => readFile(new URL(`../../../${path}`, import.meta.url), "utf8");
-    // A top-level service's block, up to the next key that opens a block at the same indent.
-    const service = (compose: string, name: string) => compose.split(`\n  ${name}:\n`)[1]?.split(/\n  [a-z]+:\n/)[0];
 
     // The Compose files list each variable a container gets, so a variable
     // set only in .env would never reach the process.
