@@ -53,6 +53,70 @@ current contribution policy requires at least 1,000 GitHub stars for the
 upstream repository. That does not prevent operating and testing the same file
 as a user-defined Service.
 
+## Create a managed instance with the script
+
+`deploy/coolify-provision.ts` does the install steps above through Coolify's
+API, for a managed instance: one Service per customer. Run it from a checkout
+of the release you deploy, with Node 24:
+
+```sh
+export COOLIFY_URL=https://coolify.example.com
+export COOLIFY_TOKEN=...              # a Coolify API token, see below
+export COOLIFY_PROJECT_UUID=...       # the project that holds customer instances
+export COOLIFY_SERVER_UUID=...        # the server to run it on
+export COOLIFY_SSH=root@coolify.example.com   # optional, see step 5
+
+node deploy/coolify-provision.ts --slug acme --domain acme.example.com --version 0.5.0 --dry-run
+node deploy/coolify-provision.ts --slug acme --domain acme.example.com --version 0.5.0
+```
+
+The token needs Coolify's `read`, `write`, `deploy` and `read:sensitive`
+permissions. The script reads saved values to compare them with its inputs
+and to check the secrets exist; it prints none of them.
+`COOLIFY_ENVIRONMENT` picks the environment by name (default `production`).
+Set `COOLIFY_DESTINATION_UUID` when the server has more than one destination.
+
+For the slug `acme`, the script:
+
+1. creates a Service named `ironside-acme` from the checkout's
+   `deploy/coolify.yaml`, with `https://acme.example.com` as the `web` domain.
+   `WEB_ORIGINS` follows from that domain.
+2. leaves the secrets to Coolify, which generates them from the Compose file.
+   On every run, before it deploys or runs owner setup, it checks that each
+   has a value. It never sets, reads out or prints one.
+3. sets `IRONSIDE_VERSION`, `ALLOW_PRIVATE_IMPORT_EXPORT_DESTINATIONS=false`
+   and all 14 [resource limits](#resource-limits), at their defaults unless
+   `--set` overrides one, such as `--set IRONSIDE_CLICKHOUSE_MEMORY_LIMIT=4g`.
+   It refuses less than `6m` of memory or `0.01` CPUs, which Docker would
+   read as no limit or refuse to start. It also saves
+   `IRONSIDE_PROVISION_COMPOSE_SHA256`, the hash of the Compose file it sent.
+4. deploys the Service and waits until Coolify reports `web`, `api` and
+   `worker` healthy, for up to 15 minutes (`--timeout-minutes`).
+5. runs owner setup in the `api` container over `ssh $COOLIFY_SSH` and prints
+   the setup link, `https://acme.example.com/setup`, with the code to send
+   the customer. The code works once and expires after 15 minutes. Without
+   `COOLIFY_SSH`, it prints the `docker exec` command to run on the server.
+
+`--version` must be a release later than 0.4.1: older releases ignore the
+resource limits and `ALLOW_PRIVATE_IMPORT_EXPORT_DESTINATIONS`. Use the
+checkout of that release, so its `deploy/coolify.yaml` matches its images.
+
+Running it again for the same slug changes nothing in Coolify. If the Service
+is healthy it only runs owner setup again, which replaces the earlier code
+while setup is open and reports it done once the customer has finished it.
+If the Service was never deployed or stopped, it deploys it. If the domain,
+version, a limit or the Compose file differ from the saved Service, it lists
+the differences and stops without changing anything; updates follow
+[Update an instance](#update-an-instance). `--dry-run` only reads from
+Coolify, never runs owner setup, and prints what the script would do.
+
+If a run stops right after creating the Service, before it saves the
+settings, later runs refuse that Service as one the script did not configure.
+Nothing was deployed: delete the Service in Coolify and run the script again.
+
+The script was tested against a fake Coolify API, not a real Coolify. Check
+the first instance it creates in Coolify's UI.
+
 ## Resource limits
 
 Each container has a memory limit and a CPU limit, so one busy instance cannot
