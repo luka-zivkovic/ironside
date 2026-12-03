@@ -33,6 +33,9 @@
     },
     {
       "path": "./apps/web"
+    },
+    {
+      "path": "./deploy"
     }
   ]
 }
