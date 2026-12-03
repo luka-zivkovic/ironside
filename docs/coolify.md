@@ -351,12 +351,11 @@ holds, or is about to hold, anyway. It can still overwrite its own
 instances' dated copies, and delete or overwrite their raw copies. The
 earlier versions stay for the noncurrent days below, 14 for a dated copy and
 30 for a raw object, and the [weekly check](#check-the-copies-every-week)
-finds such changes while they stay, with the one exception it names.
-
-If a server may have been broken into, delete its key at the provider at
-once. Recover each of its instances onto another server
-([Restore an instance](#restore-an-instance)), from a copy the weekly check
-does not list or from a copy as it was before it was overwritten.
+finds such changes while they stay, with the one exception it names. It can
+also write new copies under any stamp, and its nightly backups copy whatever
+it changed in the databases. The check finds neither. If a server may have
+been broken into, follow [Recover from a break-in](#recover-from-a-break-in)
+at once.
 
 | Prefix | Holds | Current versions expire | Noncurrent versions expire |
 |---|---|---|---|
@@ -500,30 +499,30 @@ Every week, from your own machine with the operator's key in `mc`'s
    the step lists that instance's raw objects and cannot find overwrites
    among them; step 2 still finds deletions.
 
-If step 2 or 3 finds anything, treat the server as broken into
-([Where the copies go](#where-the-copies-go)) and act within the week: the
+If step 2 or 3 finds anything, treat the server as broken into and follow
+[Recover from a break-in](#recover-from-a-break-in) within the week: the
 earlier versions are gone 14 days after a dated copy was overwritten, and 30
-days after a raw object was. To restore a copy as it was before, give
-`ironside-restore` how long ago that was, such as `3d`; bring raw objects
-back with `--rewind` ([Restore an instance](#restore-an-instance), steps 2, 5
-and 6).
+days after a raw object was.
 
 ### Restore an instance
 
 The same steps restore a backup into a disposable Service to prove it works,
 and recover an instance that was lost. Prove it with copies of the internal
 test instance, at least once a quarter and after any change to these steps.
-Restore a customer's copy only to recover that customer's instance.
+Restore a customer's copy only to recover that customer's instance. After a
+break-in, follow [Recover from a break-in](#recover-from-a-break-in), which
+changes steps 1, 3, 5 and 7.
 
 Save these commands as `/usr/local/sbin/ironside-restore` on each server,
 owned by root and executable:
 
 ```sh
 #!/bin/sh
-# ironside-restore <Service uuid> <copy, such as daily/acme/20261201T033000Z> [how long ago, such as 3d]
+# ironside-restore <Service uuid> <copy, such as daily/acme/20261201T033000Z> [UTC time, such as 2026-12-02T00:00:00Z]
 # Replaces the Service's Postgres and ClickHouse with the copy, or with the
-# copy as it was that long ago, and leaves its api and worker stopped. Reads
-# the restore key from /root/ironside-restore.env and leaves it there.
+# copy as it was at that time by the provider's write times, and leaves its
+# api and worker stopped. Reads the restore key from
+# /root/ironside-restore.env and leaves it there.
 set -eu
 umask 077
 UUID=$1
@@ -576,11 +575,8 @@ echo "restored $COPY into $UUID; api and worker are stopped"
    domain only the operator uses. To recover a lost instance instead, first
    comment out its lines in root's crontab, then delete its old Service in
    Coolify, use its slug and domain, set `SERVICE_HEX_64_ENCRYPTION` in the
-   new Service to the value in the recovery record and redeploy it. If the
-   instance may have been lost to a break-in, create the new Service on
-   another server (`COOLIFY_SERVER_UUID`),
-   [set that server up](#set-up-each-server), and add the slug to its key.
-   Below, `NEW` is the new Service's uuid: `NEW=<uuid>`.
+   new Service to the value in the recovery record and redeploy it. Below,
+   `NEW` is the new Service's uuid: `NEW=<uuid>`.
 2. With the provider account, make a restore key that can list and read
    objects and their versions under `daily/<slug>/`, `weekly/<slug>/`,
    `pre-update/<slug>/` and `raw/<slug>/` of the instance whose copy you
@@ -589,9 +585,7 @@ echo "restored $COPY into $UUID; api and worker are stopped"
    `MC_HOST_offsite=...` form as the server's key, to
    `/root/ironside-restore.env` on the server, readable only by root.
 3. Run `ironside-restore "$NEW" daily/<slug>/<stamp>`, or a `weekly` or
-   `pre-update` copy. To restore a copy as it was before it was overwritten,
-   add how long ago that was, such as `3d`. Coolify shows the Service as
-   unhealthy until step 7.
+   `pre-update` copy. Coolify shows the Service as unhealthy until step 7.
 4. For a proof only, turn off every scheduled export, OTLP forward, webhook
    and import in the copy. The worker would otherwise run the source's: a
    forward without an auth header needs no secret, so it would send the
@@ -617,8 +611,14 @@ echo "restored $COPY into $UUID; api and worker are stopped"
 
    To bring the raw log back as it was at an earlier time in the last 30
    days, such as before objects were deleted from the copy, copy it with
-   `--rewind` instead of the mirror, here as it was 3 days ago:
-   `run_mc cp --recursive --rewind 3d "offsite/ironside-backups/raw/<slug>/" dst/ironside-raw/`.
+   `--rewind` instead of the mirror, and count it as it was then. `AT` is
+   that time in UTC, such as `AT=2026-12-02T00:00:00Z`:
+
+   ```sh
+   run_mc cp --recursive --rewind "$AT" "offsite/ironside-backups/raw/<slug>/" dst/ironside-raw/
+   run_mc ls --recursive --rewind "$AT" "offsite/ironside-backups/raw/<slug>/raw/" | wc -l
+   run_mc ls --recursive dst/ironside-raw/raw/ | wc -l
+   ```
 6. Delete `/root/ironside-restore.env` from the server and the restore key
    at the provider. Do this whether steps 3 to 5 worked or not; to try
    again, make a new key.
@@ -646,6 +646,75 @@ echo "restored $COPY into $UUID; api and worker are stopped"
 
 Persistent volumes survive container recreation but are not backups. Do not
 rename or remove the four `ironside_*_data` mounts during an update.
+
+### Recover from a break-in
+
+Recover every instance on a server that may have been broken into, whether
+the [weekly check](#check-the-copies-every-week) or something else found it.
+Use only copies as they were before the break-in. A copy written after it
+may hold the attacker's changes, such as owner accounts, credentials,
+webhooks or forwards they added, or be a dump they wrote themselves, which
+`pg_restore` would run as the database's superuser. The stamp in a copy's
+name proves nothing, because the server's key can write any name. The write
+time the provider stores with each file does.
+
+1. Delete the server's key at the provider at once. Do not use the server
+   again until it is rebuilt.
+2. Find the earliest time the server may have been broken into, from its
+   logs and from the write times of the versions the weekly check listed
+   (`mc ls --versions offsite/ironside-backups/<key>` prints them). It is no
+   later than the first overwrite. When unsure, take an earlier time: an
+   older copy loses more data, but a newer one may carry the break-in.
+   Below, `AT` is that time in UTC, such as `AT=2026-12-02T00:00:00Z`.
+3. With the operator's key, list the instance's copies as they were at
+   `AT`:
+
+   ```sh
+   for KIND in daily weekly pre-update; do
+     mc ls --recursive --rewind "$AT" "offsite/ironside-backups/$KIND/<slug>/"
+   done
+   ```
+
+   `--rewind` shows each file as it was at `AT`, by its stored write time,
+   and leaves out every file written after `AT`, whatever stamp its name
+   holds. Choose the newest copy listed with both its `postgres.dump` and its
+   `clickhouse/` files, by the times `mc` prints. If none is listed, every
+   copy from before the break-in has expired, and each one left may carry
+   it: restore none of them, and tell the customer.
+4. Restore that copy ([Restore an instance](#restore-an-instance)) with
+   these changes:
+   - Step 1: create the new Service on another server
+     (`COOLIFY_SERVER_UUID`), [set that server up](#set-up-each-server), add
+     the slug to its key, and point the domain at it. Do not set
+     `SERVICE_HEX_64_ENCRYPTION` to the recorded value, which the attacker
+     could read: keep the one Coolify generates, and record it instead.
+   - Step 3: run `ironside-restore "$NEW" <copy> "$AT"`, so every file is read
+     as it was at `AT`. A copy written after `AT` has no file then, and the
+     restore stops before it drops anything.
+   - Step 5: copy the raw log as it was at `AT` with `--rewind "$AT"`, as
+     that step shows, instead of mirroring it.
+   - Step 7: put the crontab lines back only after step 5 below.
+5. With the provider account, delete every version written after `AT` under
+   the instance's `daily/<slug>/`, `weekly/<slug>/` and `pre-update/<slug>/`.
+   `mc ls --versions --recursive` prints each version's write time and id;
+   delete one with `mc rm --version-id <id> offsite/ironside-backups/<key>`.
+   That removes the copies the attacker wrote or changed, so no later restore
+   can choose one, and the weekly check stops listing their keys. The raw
+   copy needs nothing: the next backup mirrors the restored raw log over it.
+6. Replace everything the attacker could read on the server, or capture
+   there, where Coolify's proxy decrypted every request:
+   - Export, forward, webhook and import-source credentials. The new
+     encryption secret cannot read them, so their scheduled runs fail with a
+     decryption error. Ask the customer to make new credentials at each
+     provider and revoke the old ones, then delete and recreate each export,
+     forward, webhook and import source with the new ones. A recreated webhook
+     gets a new signing secret.
+   - Machine credentials. Ask the customer to issue a new one for each and
+     revoke every old one.
+   - The owner password. Run
+     `docker exec "api-$NEW" node apps/api/dist/src/scripts/owner-recovery.js`
+     and send the customer the code and the `/recover` link it prints.
+     Recovery sets a new password and signs out every session.
 
 ## Local validation
 

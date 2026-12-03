@@ -1,4 +1,6 @@
+import { execFile } from "node:child_process";
 import { readdir, readFile } from "node:fs/promises";
+import { promisify } from "node:util";
 import { rawObjectKey } from "@ironside/shared";
 import { describe, expect, it } from "vitest";
 import { composeService, composeServiceNames, yamlBlock } from "./support/compose.js";
@@ -57,6 +59,31 @@ const positions = (text: string, parts: string[]) =>
   });
 
 const ascending = (numbers: number[]) => [...numbers].sort((a, b) => a - b);
+
+/** Text with every run of white space, line breaks included, made one space. */
+const prose = (text: string) => text.replace(/\s+/g, " ").trim();
+
+/** Item `n` of the first numbered list in a text, as prose. */
+const step = (text: string, n: number) => {
+  const start = text.indexOf(`\n${n}. `);
+  if (start === -1) throw new Error(`no step ${n}`);
+  const rest = text.slice(start + `\n${n}. `.length);
+  const end = rest.search(new RegExp(`\\n${n + 1}\\. |\\n\\n(?! )`));
+  return prose(end === -1 ? rest : rest.slice(0, end));
+};
+
+/** The numbers of the steps of a list whose text matches a pattern. */
+const stepsMatching = (text: string, count: number, pattern: RegExp) =>
+  Array.from({ length: count }, (_, index) => index + 1).filter((n) => pattern.test(step(text, n)));
+
+/** The `<kind>/...` paths a text names in backticks. */
+const prefixes = (text: string) => [...text.matchAll(/`([a-z-]+\/[^`]*)`/g)].map((match) => match[1] ?? "");
+
+/** The kinds of copy ironside-backup takes, from its usage line. */
+const backupKinds = (docs: string) => /^# ironside-backup <slug> <Service uuid> \[([a-z|-]+)\]$/m.exec(docs)?.[1]?.split("|");
+
+/** Blocks of text split at blank lines and at the start of each list item. */
+const blocks = (text: string) => text.split(/\n\s*\n|\n(?= *(?:\d+\.|-) )/);
 
 // GitHub's heading anchors: lower case, punctuation dropped, spaces to dashes.
 const anchor = (heading: string) =>
@@ -232,16 +259,36 @@ describe("Managed-instance runbook in docs/coolify.md", () => {
     expect(deletion).toBeGreaterThan(lastUse);
     expect(start).toBeGreaterThan(deletion);
 
+    // The deletion is a step of its own, done whether every step that uses
+    // the key worked or not.
+    const restoreSteps = restore.slice(steps);
+    expect(stepsMatching(restoreSteps, 8, /ironside-restore "\$NEW"|--env-file \/root\/ironside-restore\.env/)).toEqual([3, 5]);
+    expect(step(restoreSteps, 6)).toBe(`${deleted} at the provider. Do this whether steps 3 to 5 worked or not; to try again, make a new key.`);
+
+    const way = rollout.slice(rollout.indexOf("To go back,"));
+    expect(stepsMatching(way, 4, /ironside-restore /)).toEqual([1]);
+    expect(step(way, 2)).toBe(
+      `${deleted} at the provider, whether step 1 worked or not. If it failed, find out why and start again at step 1 with a new key.`
+    );
     const back = positions(rollout, ["ironside-restore <uuid> pre-update/", deleted, "Set the old `IRONSIDE_VERSION`"]);
     expect(back).toEqual(ascending(back));
+
+    // A restore key reaches only the restored instance's prefixes, in the
+    // table and in the step that makes it.
+    const kinds = [...(backupKinds(docs) ?? []), "raw"];
+    const row = /^\| one per restore[^\n]*$/m.exec(docs)?.[0] ?? "";
+    for (const text of [row, step(restoreSteps, 2)]) {
+      const named = prefixes(text).filter((path) => !path.startsWith("/"));
+      expect(named.map((path) => path.replace(/\/<slug>\/$/, ""))).toEqual(kinds);
+    }
   });
 
   it("checks every prefix the backup writes for overwritten keys while their earlier versions are kept", async () => {
     const docs = await runbook();
-    const kinds = /^# ironside-backup <slug> <Service uuid> \[([a-z|-]+)\]$/m.exec(docs)?.[1]?.split("|");
+    const kinds = backupKinds(docs);
     expect(kinds).toEqual(["daily", "weekly", "pre-update"]);
 
-    const check = /mc ls --versions --recursive offsite\/ironside-backups\/ \|[\s\S]*?grep -E '([^']+)' \| sort \| uniq -d/.exec(docs);
+    const check = /mc ls --versions --recursive offsite\/ironside-backups\/ \|[^`]*?grep -E '([^']+)' \| sort \| uniq -d/.exec(docs);
     expect(check).not.toBeNull();
     const listed = new RegExp(check?.[1] ?? "$^");
     for (const kind of kinds ?? []) expect(listed.test(`${kind}/acme/20261201T033000Z/postgres.dump`)).toBe(true);
@@ -254,6 +301,90 @@ describe("Managed-instance runbook in docs/coolify.md", () => {
       const days = new RegExp(`^\\| \`${kind}/<slug>/<stamp>/\` \\|[^|]+\\|[^|]+\\| (\\d+) days? after \\|$`, "m").exec(docs)?.[1];
       expect(Number(days)).toBeGreaterThan(7);
     }
+  });
+
+  it("prints exactly the overwritten dated files and raw event objects from mc's version listing", async () => {
+    const docs = await runbook();
+    const pipeline = /mc ls --versions --recursive offsite\/ironside-backups\/ \|[^`]*?\| uniq -d/.exec(docs)?.[0];
+    expect(pipeline).toBeDefined();
+
+    const raw = (batch: string) => `raw/acme/${rawObjectKey("proj_1", new Date("2026-12-01T00:00:00Z"), batch)}`;
+    // Lines as `mc ls --versions --recursive` prints them: newest version first.
+    const version = (time: string, id: string, ord: number, kind: "PUT" | "DEL", key: string) =>
+      `[2026-12-${time} UTC] ${kind === "PUT" ? " 1.2MiB" : "    0B"} STANDARD ${id} v${ord} ${kind} ${key}`;
+    const listing = [
+      // Overwritten: two PUT versions.
+      version("02 10:00:00", "c3", 2, "PUT", "daily/acme/20261201T033000Z/postgres.dump"),
+      version("01 03:30:05", "c2", 1, "PUT", "daily/acme/20261201T033000Z/postgres.dump"),
+      version("01 03:30:06", "c4", 1, "PUT", "daily/acme/20261201T033000Z/clickhouse/.backup"),
+      version("02 10:01:00", "w2", 2, "PUT", "weekly/acme/20261129T033000Z/postgres.dump"),
+      version("01 03:30:05", "w1", 1, "PUT", "weekly/acme/20261129T033000Z/postgres.dump"),
+      version("02 10:02:00", "p2", 2, "PUT", "pre-update/acme/20261130T101500Z/postgres.dump"),
+      version("01 10:15:05", "p1", 1, "PUT", "pre-update/acme/20261130T101500Z/postgres.dump"),
+      // Expired by lifecycle: a delete marker over one PUT.
+      version("02 00:00:00", "e2", 2, "DEL", "daily/acme/20261124T033000Z/postgres.dump"),
+      version("01 03:30:05", "e1", 1, "PUT", "daily/acme/20261124T033000Z/postgres.dump"),
+      // Raw event objects: one overwritten, one deleted by retention, one written once.
+      version("02 10:03:00", "r2", 2, "PUT", raw("batch_1")),
+      version("01 00:00:01", "r1", 1, "PUT", raw("batch_1")),
+      version("02 00:00:00", "d2", 2, "DEL", raw("batch_2")),
+      version("01 00:00:01", "d1", 1, "PUT", raw("batch_2")),
+      version("01 00:00:01", "o1", 1, "PUT", raw("batch_3")),
+      // Rewritten in place by design, so never listed.
+      version("02 00:00:01", "q2", 2, "PUT", "raw/acme/pending-ingest/.internal/cursor.json"),
+      version("01 00:00:01", "q1", 1, "PUT", "raw/acme/pending-ingest/.internal/cursor.json")
+    ].join("\n");
+
+    const { stdout } = await promisify(execFile)("sh", ["-c", `mc() { printf '%s\\n' "$LISTING"; }\n${pipeline}`], {
+      env: { PATH: process.env.PATH, LC_ALL: "C", LISTING: listing }
+    });
+    expect(stdout.split("\n").filter(Boolean)).toEqual([
+      "daily/acme/20261201T033000Z/postgres.dump",
+      "pre-update/acme/20261130T101500Z/postgres.dump",
+      raw("batch_1"),
+      "weekly/acme/20261129T033000Z/postgres.dump"
+    ]);
+  });
+
+  it("recovers from a break-in only from copies as they were before it, and sends every break-in there", async () => {
+    const [docs, drills] = await Promise.all([read("docs/coolify.md"), read("docs/release-drills.md")]);
+    const recovery = section(docs, "Recover from a break-in", 3);
+    const restore = section(docs, "Restore an instance", 3);
+    const kinds = backupKinds(docs);
+
+    // The copies are listed as they were at the break-in, by the provider's
+    // write times, under every prefix the backup writes.
+    const listing = /for KIND in ([a-z -]+); do\n\s+mc ls --recursive --rewind "\$AT" "offsite\/ironside-backups\/\$KIND\/<slug>\/"\n\s+done/.exec(recovery);
+    expect(listing?.[1]?.split(" ")).toEqual(kinds);
+
+    // The restore reads every file of the copy as it was then.
+    expect(recovery).toContain('`ironside-restore "$NEW" <copy> "$AT"`');
+    const restoreScript = commands(script(docs, "ironside-restore"));
+    expect(restoreScript).toContain("REWIND=${3:-}");
+    expect(restoreScript).toMatch(/--entrypoint mc "\$MC_IMAGE" \\\n\s+cp --recursive \$\{REWIND:\+--rewind "\$REWIND"\} "offsite\/\$BUCKET\/\$COPY\/" \/backup\//);
+
+    // The raw log is copied and counted as it was then, not mirrored.
+    expect(recovery).toContain('with `--rewind "$AT"`');
+    expect(restore).toContain('run_mc cp --recursive --rewind "$AT" "offsite/ironside-backups/raw/<slug>/" dst/ironside-raw/');
+    expect(restore).toContain('run_mc ls --recursive --rewind "$AT" "offsite/ironside-backups/raw/<slug>/raw/" | wc -l');
+
+    // Versions written after the break-in are deleted under every dated prefix.
+    const cleanup = step(recovery, 5);
+    expect(cleanup).toContain("delete every version written after `AT`");
+    expect(prefixes(cleanup).filter((path) => path.endsWith("/<slug>/")).map((path) => path.replace(/\/<slug>\/$/, ""))).toEqual(kinds);
+
+    // The recovered instance gets a new encryption secret and a new owner password.
+    expect(prose(recovery)).toContain("Do not set `SERVICE_HEX_64_ENCRYPTION` to the recorded value");
+    const ownerRecovery = /docker exec "api-\$NEW" node apps\/api\/dist\/(src\/scripts\/[\w-]+)\.js/.exec(recovery)?.[1];
+    expect(ownerRecovery).toBe("src/scripts/owner-recovery");
+    expect(await read(`apps/api/${ownerRecovery}.ts`)).toContain('generateOwnerChallengeToken("recovery")');
+
+    // Every other mention of a break-in sends the reader to the section.
+    const unlinked = [
+      ...blocks(docs.replace(recovery, "")).filter((block) => !block.includes("](#recover-from-a-break-in)")),
+      ...blocks(drills).filter((block) => !block.includes("](coolify.md#recover-from-a-break-in)"))
+    ].filter((block) => /break-in|broken into/i.test(block));
+    expect(unlinked).toEqual([]);
   });
 
   it("links only to sections that exist", async () => {

@@ -60,13 +60,23 @@ Follows [Back up a managed instance](coolify.md#back-up-a-managed-instance).
    needs more than the key allows, widen the policy only that far and write
    down why.
 4. Run the [weekly check](coolify.md#check-the-copies-every-week) and check
-   that step 3 prints nothing. Then, with the server's key, overwrite the
-   `postgres.dump` of one copy, and check that step 3 prints its key.
-5. Restore the copy you overwrote, as it was before the overwrite, into a
-   new disposable Service
-   ([Restore an instance](coolify.md#restore-an-instance)), and compare the
-   counts. Check that the restore key cannot read another slug's prefixes,
-   and that `/root/ironside-restore.env` is gone afterwards.
+   that step 3 prints nothing. Note the time in UTC as `AT`, and wait a
+   minute. Then, with the server's key, overwrite the `postgres.dump` of one
+   copy, check that step 3 prints its key, and take a `pre-update` copy by
+   hand.
+5. Recover as if the server had been broken into at `AT`
+   ([Recover from a break-in](coolify.md#recover-from-a-break-in), steps 2
+   to 4), but into a new disposable Service on the same server, as a proof
+   does ([Restore an instance](coolify.md#restore-an-instance)). Check that
+   the recovery's list shows the copy you overwrote and not the `pre-update`
+   copy. Before restoring, run `ironside-restore` with the `pre-update` copy
+   and `"$AT"`, and check that it fails before it stops `api` and `worker`.
+   Then restore the copy you overwrote with `"$AT"`, and compare the counts.
+   Check that the restore key cannot read another slug's prefixes, and that
+   `/root/ironside-restore.env` is gone afterwards.
+6. Delete the versions written after `AT`, as step 5 of the recovery says,
+   and check that step 3 of the weekly check prints nothing again. Otherwise
+   it prints the overwrite for 14 days.
 
 ### 3. Managed instances: roll out a release
 
