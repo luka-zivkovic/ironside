@@ -208,4 +208,42 @@ describe("POST /api/v1/feedback (live stack)", () => {
     expect(await redis.ttl(key)).toBeGreaterThan(0);
     await redis.del(key);
   });
+
+  it("counts one new rating sent several times at once as one score, and stores none on a full trace", async () => {
+    const traceId = `trace_${ulid()}`;
+    const key = `feedback:trace:${projectA}:${traceId}`;
+    const counted = Array.from({ length: FEEDBACK_MAX_SCORES_PER_TRACE - 1 }, (_, i) => `fb_counted_${i}`);
+    await redis.sadd(key, ...counted);
+    const token = createFeedbackToken({ credentialToken: ingestA.token, traceId });
+    const sendTogether = (name: string) => Promise.all([1, 2, 3].map(() => postFeedback({ token, name, value: 1 })));
+
+    const last = await sendTogether("last");
+    const lastIds = new Set<string>();
+    for (const res of last) lastIds.add(((await acceptedBatch(res)).events[0]?.body as { id: string }).id);
+    expect(lastIds.size).toBe(1);
+    for (let round = 0; round < 5; round++) {
+      expect((await sendTogether(`extra_${round}`)).map((res) => res.status)).toEqual([429, 429, 429]);
+    }
+
+    expect(await redis.scard(key)).toBe(FEEDBACK_MAX_SCORES_PER_TRACE);
+    expect(await redis.sismember(key, [...lastIds][0]!)).toBe(1);
+    await redis.del(key);
+  });
+
+  it("never pushes a trace's window out, and gives a set left without one its window", async () => {
+    const traceId = `trace_${ulid()}`;
+    const key = `feedback:trace:${projectA}:${traceId}`;
+    const token = createFeedbackToken({ credentialToken: ingestA.token, traceId });
+    await acceptedBatch(await postFeedback({ token, name: "thumbs", value: true }));
+
+    await redis.expire(key, 100);
+    await acceptedBatch(await postFeedback({ token, name: "category", stringValue: "too long" }));
+    await acceptedBatch(await postFeedback({ token, name: "thumbs", value: false }));
+    expect(await redis.ttl(key)).toBeLessThanOrEqual(100);
+
+    await redis.persist(key);
+    await acceptedBatch(await postFeedback({ token, name: "thumbs", value: true }));
+    expect(await redis.ttl(key)).toBeGreaterThan(FEEDBACK_TRACE_WINDOW_SECONDS - 60);
+    await redis.del(key);
+  });
 });

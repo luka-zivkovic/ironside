@@ -43,46 +43,26 @@ class FakeRedis {
     this.strings.set(key, String(next));
     return next;
   }
-  async expire(key: string, seconds: number, mode?: "NX") {
-    if (!this.strings.has(key) && !this.sets.has(key)) return 0;
-    if (mode === "NX" && this.ttls.has(key)) return 0;
+  async expire(key: string, seconds: number) {
+    if (!this.strings.has(key)) return 0;
     this.ttls.set(key, seconds);
     return 1;
   }
-  async sadd(key: string, member: string) {
+  // Stands in for admitToTrace's Lua script, which feedback.test.ts runs
+  // against Redis. Like a script, it does all its work before its first
+  // await, so no other request's command runs in the middle of it.
+  async eval(_script: string, _keys: number, key: string, member: string, window: number, cap: number) {
     const set = this.sets.get(key) ?? new Set<string>();
-    this.sets.set(key, set);
-    if (set.has(member)) return 0;
-    set.add(member);
-    return 1;
-  }
-  async scard(key: string) {
-    return this.sets.get(key)?.size ?? 0;
-  }
-  async srem(key: string, member: string) {
-    const set = this.sets.get(key);
-    if (!set?.delete(member)) return 0;
-    if (set.size === 0) {
-      this.sets.delete(key);
-      this.ttls.delete(key);
+    let admitted = 1;
+    if (!set.has(member)) {
+      if (set.size < cap) set.add(member);
+      else admitted = 0;
     }
-    return 1;
-  }
-  // MULTI/EXEC: no other client's command runs between the queued ones. Each
-  // fake command does its work before its first await, so starting them all
-  // in one synchronous pass gives the same guarantee.
-  multi() {
-    const queued: (() => Promise<unknown>)[] = [];
-    const transaction = {
-      sadd: (key: string, member: string) => (queued.push(() => this.sadd(key, member)), transaction),
-      expire: (key: string, seconds: number, mode?: "NX") => (queued.push(() => this.expire(key, seconds, mode)), transaction),
-      scard: (key: string) => (queued.push(() => this.scard(key)), transaction),
-      exec: async () => {
-        const started = queued.map((run) => run());
-        return (await Promise.all(started)).map((result) => [null, result]);
-      }
-    };
-    return transaction;
+    if (set.size > 0) {
+      this.sets.set(key, set);
+      if (!this.ttls.has(key)) this.ttls.set(key, window);
+    }
+    return admitted;
   }
 }
 
@@ -290,6 +270,25 @@ describe("POST /api/v1/feedback", () => {
     const responses = await Promise.all([post({ token, name: "last_a", value: 1 }), post({ token, name: "last_b", value: 1 })]);
 
     expect(responses.map((res) => res.status).sort()).toEqual([202, 429]);
+    expect(redis.sets.get("feedback:trace:proj_a:busy_trace")?.size).toBe(FEEDBACK_MAX_SCORES_PER_TRACE);
+  });
+
+  it("counts one new rating sent several times at once as one score, and stores none on a full trace", async () => {
+    const { post, redis, storedBatches } = setup({ credentials: [projectA] });
+    const token = createFeedbackToken({ credentialToken: projectA.token, traceId: "busy_trace" });
+    for (let i = 0; i < FEEDBACK_MAX_SCORES_PER_TRACE - 1; i++) {
+      expect((await post({ token, name: `n${i}`, value: i })).status).toBe(202);
+    }
+    const sendTogether = (name: string) => Promise.all([1, 2, 3].map(() => post({ token, name, value: 1 })));
+
+    // The same id three times: one slot, then resends of it.
+    expect((await sendTogether("last")).map((res) => res.status)).toEqual([202, 202, 202]);
+    for (let round = 0; round < 5; round++) {
+      expect((await sendTogether(`extra_${round}`)).map((res) => res.status)).toEqual([429, 429, 429]);
+    }
+
+    const storedIds = new Set(storedBatches().map((batch) => (batch.events[0]?.body as { id: string }).id));
+    expect(storedIds.size).toBe(FEEDBACK_MAX_SCORES_PER_TRACE);
     expect(redis.sets.get("feedback:trace:proj_a:busy_trace")?.size).toBe(FEEDBACK_MAX_SCORES_PER_TRACE);
   });
 

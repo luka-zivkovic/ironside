@@ -64,35 +64,44 @@ function feedbackTokenAuth(deps: FeedbackDeps): MiddlewareHandler<FeedbackEnv> {
   };
 }
 
+// KEYS[1] is the trace's set; ARGV is the score id, the window in seconds and
+// the cap. Returns 1 when the id is admitted and 0 when the trace is full.
+const ADMIT_TO_TRACE_SCRIPT = `
+local admitted = 1
+if redis.call("SISMEMBER", KEYS[1], ARGV[1]) == 0 then
+  if redis.call("SCARD", KEYS[1]) < tonumber(ARGV[3]) then
+    redis.call("SADD", KEYS[1], ARGV[1])
+  else
+    admitted = 0
+  end
+end
+redis.call("EXPIRE", KEYS[1], ARGV[2], "NX")
+return admitted
+`;
+
 /**
  * Admits a score id to the trace's set of browser feedback. A resend of an
- * id already in the set is free; a new id past the cap is taken back out.
+ * id already in the set is free; a new id is added only while the set has
+ * room, so nothing is ever added and taken back out.
  *
- * The add, the expiry and the count run in one MULTI, so concurrent requests
- * each count the set as it stands after their own add, and every request sets
- * the window's expiry when the set has none (EXPIRE NX, Redis 7). The window
- * starts with the set's first id and is never pushed out, and a set left
- * without an expiry by a failed request gets one on the next request. Only
- * the take-back is a step of its own: if it fails, the request errors and a
- * retry of that id finds it counted and goes through, one over the cap.
+ * The check, the add and the expiry run as one Lua script, so no other
+ * request sees a step of it: concurrent requests fill exactly the free
+ * slots, and a set never holds more than the cap. Every request sets the
+ * window's expiry when the set has none (EXPIRE NX, Redis 7), so the window
+ * starts with the set's first id, is never pushed out, and a set left
+ * without an expiry gets one on the next request.
  */
 async function admitToTrace(redis: Redis, projectId: string, traceId: string, scoreId: string): Promise<boolean> {
   const key = `${TRACE_LIMIT_PREFIX}${projectId}:${traceId}`;
-  const results = await redis
-    .multi()
-    .sadd(key, scoreId)
-    .expire(key, FEEDBACK_TRACE_WINDOW_SECONDS, "NX")
-    .scard(key)
-    .exec();
-  if (!results) throw new Error("feedback trace limit transaction was aborted");
-  for (const [error] of results) {
-    if (error) throw error;
-  }
-  const added = results[0]?.[1];
-  const size = Number(results[2]?.[1]);
-  if (added === 0 || size <= FEEDBACK_MAX_SCORES_PER_TRACE) return true;
-  await redis.srem(key, scoreId);
-  return false;
+  const admitted = await redis.eval(
+    ADMIT_TO_TRACE_SCRIPT,
+    1,
+    key,
+    scoreId,
+    FEEDBACK_TRACE_WINDOW_SECONDS,
+    FEEDBACK_MAX_SCORES_PER_TRACE
+  );
+  return admitted === 1;
 }
 
 /**
