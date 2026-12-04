@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { isoDateTime } from "./iso-datetime.js";
 import { identifierSchema } from "./domain.js";
 import { machineCapabilitySchema } from "./management.js";
 import { traceTreeResponseSchema } from "./query.js";
@@ -21,8 +22,8 @@ export type EvaluatorContextResponse = z.infer<typeof evaluatorContextResponseSc
 
 export const evaluatorTraceSummarySchema = z.object({
   traceId: identifierSchema,
-  traceVersion: z.iso.datetime({ offset: true }),
-  timestamp: z.iso.datetime({ offset: true }),
+  traceVersion: isoDateTime({ offset: true }),
+  timestamp: isoDateTime({ offset: true }),
   name: z.string().nullable(),
   userId: z.string().nullable(),
   sessionId: z.string().nullable(),
@@ -41,7 +42,7 @@ export const evaluatorTraceFeedResponseSchema = z.object({
 export type EvaluatorTraceFeedResponse = z.infer<typeof evaluatorTraceFeedResponseSchema>;
 
 export const evaluatorTraceResponseSchema = traceTreeResponseSchema.extend({
-  traceVersion: z.iso.datetime({ offset: true })
+  traceVersion: isoDateTime({ offset: true })
 });
 export type EvaluatorTraceResponse = z.infer<typeof evaluatorTraceResponseSchema>;
 

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { isoDateTime } from "./iso-datetime.js";
 import { environmentNameSchema } from "./environment.js";
 
 // Domain model — the worker's output shape, persisted to ClickHouse.
@@ -8,8 +9,8 @@ import { environmentNameSchema } from "./environment.js";
 // - metadata values are stringified for the ClickHouse Map column; the
 //   original value survives in the raw envelope
 
-/** ISO 8601 timestamp with optional offset. */
-const timestampSchema = z.iso.datetime({ offset: true });
+/** ISO 8601 timestamp ending in `Z` or an offset; seconds are optional. */
+const timestampSchema = isoDateTime({ offset: true });
 const utf8 = new TextEncoder();
 function hasUnpairedSurrogate(value: string): boolean {
   for (let index = 0; index < value.length; index += 1) {

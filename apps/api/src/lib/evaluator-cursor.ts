@@ -1,17 +1,18 @@
+import { isoDateTime } from "@ironside/shared";
 import { z } from "zod";
 
 const bootstrapCursorSchema = z.object({
   v: z.literal(1),
   kind: z.literal("bootstrap"),
-  through: z.iso.datetime({ offset: true }),
-  afterVersion: z.iso.datetime({ offset: true }),
+  through: isoDateTime({ offset: true }),
+  afterVersion: isoDateTime({ offset: true }),
   afterTraceId: z.string()
 });
 
 const liveCursorSchema = z.object({
   v: z.literal(1),
   kind: z.literal("live"),
-  publishedAt: z.iso.datetime({ offset: true }).nullable(),
+  publishedAt: isoDateTime({ offset: true }).nullable(),
   traceId: z.string().min(1).nullable()
 }).refine((value) => (value.publishedAt === null) === (value.traceId === null));
 

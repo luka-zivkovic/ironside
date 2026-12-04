@@ -7,7 +7,7 @@ import type {
 import { getTrace, listObservationsForTrace, listScoresForTrace, listTracePage } from "@ironside/clickhouse";
 import { getProject } from "@ironside/db";
 import { safeJsonParse } from "@ironside/mappers";
-import { environmentNameSchema, traceSettledBefore } from "@ironside/shared";
+import { environmentNameSchema, isoDateTime, traceSettledBefore } from "@ironside/shared";
 import { Hono } from "hono";
 import type { Pool } from "pg";
 import { z } from "zod";
@@ -58,8 +58,8 @@ const listQuerySchema = z.object({
   userId: z.string().optional(),
   sessionId: z.string().optional(),
   environment: environmentNameSchema.optional(),
-  fromTimestamp: z.iso.datetime({ offset: true }).optional(),
-  toTimestamp: z.iso.datetime({ offset: true }).optional(),
+  fromTimestamp: isoDateTime({ offset: true }).optional(),
+  toTimestamp: isoDateTime({ offset: true }).optional(),
   orderBy: z.enum(["timestamp.asc", "timestamp.desc"]).default("timestamp.desc")
 });
 

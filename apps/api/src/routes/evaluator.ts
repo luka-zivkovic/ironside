@@ -22,6 +22,7 @@ import {
   EVALUATOR_PROTOCOL_VERSION,
   INGEST_SCHEMA_VERSION,
   evaluatorScoreInputSchema,
+  isoDateTime,
   traceSettledBefore,
   type EvaluatorContextResponse,
   type EvaluatorTraceFeedResponse,
@@ -63,7 +64,7 @@ const listQuerySchema = z.object({
 });
 
 const detailQuerySchema = z.object({
-  version: z.iso.datetime({ offset: true })
+  version: isoDateTime({ offset: true })
 });
 
 async function projectSettlement(

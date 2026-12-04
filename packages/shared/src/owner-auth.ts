@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { isoDateTime } from "./iso-datetime.js";
 
 export const ownerUsernameSchema = z
   .string()
@@ -39,9 +40,9 @@ export const ownerSessionSchema = z.object({
   organizationId: z.string(),
   organizationName: z.string(),
   username: z.string(),
-  createdAt: z.iso.datetime({ offset: true }),
-  idleExpiresAt: z.iso.datetime({ offset: true }),
-  absoluteExpiresAt: z.iso.datetime({ offset: true })
+  createdAt: isoDateTime({ offset: true }),
+  idleExpiresAt: isoDateTime({ offset: true }),
+  absoluteExpiresAt: isoDateTime({ offset: true })
 });
 export type OwnerSessionResponse = z.infer<typeof ownerSessionSchema>;
 

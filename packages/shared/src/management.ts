@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { isoDateTime } from "./iso-datetime.js";
 import { environmentNameSchema } from "./environment.js";
 
 // Owner-session contract for /api/v1/projects and the explicit
@@ -191,7 +192,7 @@ export const createMachineCredentialRequestSchema = z
   .object({
     name: z.string().trim().min(1).max(200),
     preset: machineCredentialPresetSchema,
-    expiresAt: z.iso.datetime({ offset: true }).nullable().optional()
+    expiresAt: isoDateTime({ offset: true }).nullable().optional()
   })
   .strict();
 export type CreateMachineCredentialRequest = z.infer<typeof createMachineCredentialRequestSchema>;
@@ -204,8 +205,8 @@ export type CreateMachineCredentialRequest = z.infer<typeof createMachineCredent
 // #66 makes it a discovery/UI trace filter, never destination policy.
 
 export const traceFilterSchema = z.object({
-  from: z.iso.datetime({ offset: true }).optional(),
-  to: z.iso.datetime({ offset: true }).optional(),
+  from: isoDateTime({ offset: true }).optional(),
+  to: isoDateTime({ offset: true }).optional(),
   userId: z.string().optional(),
   sessionId: z.string().optional(),
   tags: z.array(z.string()).optional(),
