@@ -145,6 +145,44 @@ describe("mapNativeEvents", () => {
     expect(rows.scores).toHaveLength(1);
   });
 
+  it("maps timestamps without seconds, as ISO 8601 allows", () => {
+    const { rows, errors } = mapNativeEvents("proj_x", [
+      event({ body: { id: "trace_1", timestamp: "2026-03-01T10:15Z" } }),
+      event({
+        id: "evt_obs",
+        type: "observation-upsert",
+        body: {
+          id: "obs_1",
+          traceId: "trace_1",
+          type: "generation",
+          startTime: "2026-03-01T10:15+02:00",
+          endTime: "2026-03-01T10:16+02:00",
+          completionStartTime: "2026-03-01T10:15:30+02:00"
+        }
+      }),
+      event({
+        id: "evt_score",
+        type: "score-upsert",
+        body: {
+          id: "score_1",
+          traceId: "trace_1",
+          name: "accuracy",
+          dataType: "numeric",
+          value: 0.9,
+          source: "api",
+          timestamp: "2026-03-01T10:17Z"
+        }
+      })
+    ]);
+    expect(errors).toEqual([]);
+    expect(rows.traces[0]?.timestamp).toBe("2026-03-01T10:15Z");
+    expect(rows.observations[0]).toMatchObject({
+      startTime: "2026-03-01T10:15+02:00",
+      endTime: "2026-03-01T10:16+02:00"
+    });
+    expect(rows.scores[0]?.timestamp).toBe("2026-03-01T10:17Z");
+  });
+
   it("skips a malformed event and reports it, without dropping the rest of the batch", () => {
     const { rows, errors } = mapNativeEvents("proj_x", [
       event({ id: "evt_bad", body: { name: "missing required fields" } }),

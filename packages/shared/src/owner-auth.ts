@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { isoDateTime } from "./iso-datetime.js";
 
 export const ownerUsernameSchema = z
   .string()
@@ -10,7 +11,20 @@ export const ownerUsernameSchema = z
 // Cap by characters at the wire boundary as well as bytes in the password
 // helper. This prevents accidentally feeding unbounded attacker input into
 // the deliberately expensive password KDF.
-export const ownerPasswordSchema = z.string().min(12).max(256);
+//
+// Characters are UTF-16 code units, as zod 4.4's `.min()` and `.max()`
+// counted them. zod 4.6 counts code points, which would refuse at login an
+// existing password of 6 to 11 emoji. The issues match the old ones.
+const MIN_PASSWORD_LENGTH = 12;
+const MAX_PASSWORD_LENGTH = 256;
+export const ownerPasswordSchema = z.string().check((ctx) => {
+  const length = ctx.value.length;
+  if (length < MIN_PASSWORD_LENGTH) {
+    ctx.issues.push({ origin: "string", code: "too_small", minimum: MIN_PASSWORD_LENGTH, inclusive: true, input: ctx.value });
+  } else if (length > MAX_PASSWORD_LENGTH) {
+    ctx.issues.push({ origin: "string", code: "too_big", maximum: MAX_PASSWORD_LENGTH, inclusive: true, input: ctx.value });
+  }
+});
 
 export const setupTokenSchema = z.string().regex(/^ironside_setup_[A-Za-z0-9_-]{43}$/);
 export const recoveryTokenSchema = z.string().regex(/^ironside_recovery_[A-Za-z0-9_-]{43}$/);
@@ -39,9 +53,9 @@ export const ownerSessionSchema = z.object({
   organizationId: z.string(),
   organizationName: z.string(),
   username: z.string(),
-  createdAt: z.iso.datetime({ offset: true }),
-  idleExpiresAt: z.iso.datetime({ offset: true }),
-  absoluteExpiresAt: z.iso.datetime({ offset: true })
+  createdAt: isoDateTime({ offset: true }),
+  idleExpiresAt: isoDateTime({ offset: true }),
+  absoluteExpiresAt: isoDateTime({ offset: true })
 });
 export type OwnerSessionResponse = z.infer<typeof ownerSessionSchema>;
 

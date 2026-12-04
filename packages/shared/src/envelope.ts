@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { isoDateTime } from "./iso-datetime.js";
 
 // Trace envelope v1 — see spec/trace-envelope-v1.md.
 // Every ingest path (native JSON, OTLP, LangFuse-compat, importers) converges
@@ -54,7 +55,7 @@ export const ingestBatchSchema = z.object({
   /** Resolved from the machine credential server-side, never client-trusted. */
   projectId: z.string().min(1),
   /** ISO 8601, API clock. */
-  receivedAt: z.iso.datetime(),
+  receivedAt: isoDateTime(),
   events: z.array(ingestEventSchema).min(1).max(MAX_EVENTS_PER_BATCH)
 });
 export type IngestBatch = z.infer<typeof ingestBatchSchema>;
@@ -69,13 +70,13 @@ export const queueMessageSchema = z.object({
   objectKey: z.string().min(1),
   eventCount: z.number().int().positive(),
   /** API acceptance time used to bound restart-safe recovery scan cycles. */
-  intentCreatedAt: z.iso.datetime().optional()
+  intentCreatedAt: isoDateTime().optional()
 });
 export type QueueMessage = z.infer<typeof queueMessageSchema>;
 
 /** Durable terminal-failure sidecar written after BullMQ exhausts retries. */
 export const failedIngestDiagnosticSchema = queueMessageSchema.extend({
-  failedAt: z.iso.datetime(),
+  failedAt: isoDateTime(),
   attemptsMade: z.number().int().nonnegative(),
   reason: z.string().min(1).max(2_000)
 });

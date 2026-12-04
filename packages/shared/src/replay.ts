@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { isoDateTime } from "./iso-datetime.js";
 import { rawDayPrefix, rawObjectKey } from "./envelope.js";
 
 // Owner contract for raw batch replay (spec/replay-v1.md): re-run chosen
@@ -20,8 +21,8 @@ export const replayBatchIdSchema = z.string().regex(/^[0-9A-HJKMNP-TV-Z]{26}$/, 
 export const createIngestReplayRequestSchema = z.union([
   z
     .object({
-      receivedFrom: z.iso.datetime({ offset: true }),
-      receivedTo: z.iso.datetime({ offset: true })
+      receivedFrom: isoDateTime({ offset: true }),
+      receivedTo: isoDateTime({ offset: true })
     })
     .strict()
     .refine((range) => Date.parse(range.receivedFrom) < Date.parse(range.receivedTo), {

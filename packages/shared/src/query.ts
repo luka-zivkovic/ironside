@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { isoDateTime } from "./iso-datetime.js";
 import { observationLevelSchema } from "./domain.js";
 import { ingestEventSchema } from "./envelope.js";
 import { environmentNameSchema } from "./environment.js";
@@ -26,8 +27,8 @@ function optionalQueryNumber(schema: z.ZodNumber) {
 }
 
 export const listTracesQuerySchema = z.object({
-  from: z.iso.datetime({ offset: true }).optional(),
-  to: z.iso.datetime({ offset: true }).optional(),
+  from: isoDateTime({ offset: true }).optional(),
+  to: isoDateTime({ offset: true }).optional(),
   userId: z.string().optional(),
   sessionId: z.string().optional(),
   environment: environmentNameSchema.optional(),

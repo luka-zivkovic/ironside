@@ -1,6 +1,6 @@
 # Trace Envelope v1
 
-Status: implemented. Owner: `@ironside/shared` (`packages/shared/src/envelope.ts`, `packages/shared/src/domain.ts`).
+Status: implemented. Owner: `@ironside/shared` (`packages/shared/src/envelope.ts`, `packages/shared/src/domain.ts`, `packages/shared/src/iso-datetime.ts`).
 
 ## Purpose
 
@@ -68,6 +68,7 @@ Rules:
     Deletions are written after the rows, so a failure in between leaves a duplicate that the retry removes, never a missing record. Days are compared only between 1970-01-01 and 2149-06-06, the range of the Date type the sort key uses, and only when the ClickHouse server's timezone is UTC, as in the shipped Compose files. Outside that range `toDate` does not return the calendar day, and in another timezone its day can differ from the UTC day (a daylight-saving jump at midnight moves a time to the previous day). So such rows are never deleted as moved and never share a key with a row the batch writes; a duplicate can remain there, a record cannot be lost. Imports delete every earlier row of a trace they rewrite.
   - Two batches writing the same record on different days at the same moment can both be written; the record's next write removes the extra row.
   - A score without a `timestamp` takes its batch's receive time, so a retried batch writes it under the same key.
+- Timestamps are ISO 8601 date-times that end in `Z` or a `±hh:mm` offset (the server-written `receivedAt`, `intentCreatedAt` and `failedAt`: `Z` only). Seconds and fractions are optional, so `2026-03-01T10:15Z` is valid. Every schema that takes a date-time, here and in the query, management, replay, evaluator and owner-auth schemas, uses `isoDateTime` (`packages/shared/src/iso-datetime.ts`), not `z.iso.datetime`, which since zod 4.6 requires seconds. A stored raw batch must map the same way when it is replayed.
 - Usage/cost unavailable = **null/absent, never zero** (rubrist convention).
 - Arbitrary metadata values are stringified for the CH Map column; original preserved in the raw envelope.
 - Trace tree must flatten to rubrist's `TraceStep[] { name?, input, output, metadata? }` via depth-first ordered observations.
