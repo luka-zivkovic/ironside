@@ -8,7 +8,7 @@
 </p>
 
 <p align="center">
-  <a href="#run-it">Run locally</a> · <a href="#install-with-your-coding-agent">Install with an agent</a> · <a href="#mcp-and-agent-harnesses">MCP & harnesses</a> · <a href="#instrument-your-app">SDK</a> · <a href="docs/self-hosting.md">Self-hosting</a>
+  <a href="#run-it">Run locally</a> · <a href="#install-with-your-coding-agent">Install with an agent</a> · <a href="#mcp-and-agent-harnesses">MCP & harnesses</a> · <a href="#instrument-your-app">SDK</a> · <a href="docs/self-hosting.md">Self-hosting</a> · <a href="docs/production.md">Production</a>
 </p>
 
 Ironside gives your AI traces a home you control. Capture model calls,
@@ -51,7 +51,7 @@ shapes are defined in
 
 Status: pre-release, under active development. See [ROADMAP.md](./ROADMAP.md). Licensed under the [MIT License](./LICENSE.md).
 
-[Self-hosting](./docs/self-hosting.md) · [SDK guide](./packages/sdk/README.md) · [Roadmap](./ROADMAP.md) · [Security](./SECURITY.md) · [Contributing](./CONTRIBUTING.md)
+[Self-hosting](./docs/self-hosting.md) · [Production](./docs/production.md) · [SDK guide](./packages/sdk/README.md) · [Roadmap](./ROADMAP.md) · [Security](./SECURITY.md) · [Contributing](./CONTRIBUTING.md)
 
 ## Install with your coding agent
 
@@ -110,7 +110,9 @@ least-privilege Ingest or Integration credentials and provides exact setup
 snippets. Copy a token into your SDK/exporter; the browser itself uses only the
 owner session and explicit project URLs. See
 [`docs/self-hosting.md`](./docs/self-hosting.md) for upgrades, owner recovery,
-credential rotation, configuration, and production considerations.
+credential rotation, and configuration, and
+[`docs/production.md`](./docs/production.md) for TLS, secrets, object storage,
+scaling, and monitoring in production.
 
 Within a project, environments are automatically observed trace attributes and
 an exact, shareable `?environment=...` filter—not access or retention scopes.

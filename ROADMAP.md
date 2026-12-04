@@ -55,4 +55,5 @@ below are complete.
   migration sources.
 
 For implemented behavior and its invariants, see [`spec/`](./spec). For
-deployment guidance, see [`docs/self-hosting.md`](./docs/self-hosting.md).
+deployment guidance, see [`docs/self-hosting.md`](./docs/self-hosting.md) and
+[`docs/production.md`](./docs/production.md).
