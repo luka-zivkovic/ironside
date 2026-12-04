@@ -81,6 +81,14 @@ batch. A staged receipt suppresses duplicate API enqueue, while terminal
 recovery continues replaying that batch until the worker marks the score
 materialized; acknowledgement never turns a failed score into silent loss.
 
+An owner's replay of a raw batch (`spec/replay-v1.md`) publishes under
+`replay:<replayId>:<batchId>`, so a replayed snapshot gets a new version. Its
+raw references are already applied and cannot be marked pending again, so the
+replay holds an `ingest_replay_barriers` row per trace from before its first
+ClickHouse write until after publication. `listPendingEvaluatorImportTraceIds`
+returns those traces with pending pull imports, and every reader that checks
+pending imports treats them as pending.
+
 Pull-import runs use renewable five-minute leases and fencing tokens. Their
 exact pending snapshots live as base64-encoded JSON recovery envelopes in
 PostgreSQL (so valid U+0000 payload content cannot poison `jsonb`), so a crashed,

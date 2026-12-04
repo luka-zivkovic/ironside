@@ -165,6 +165,8 @@ services:
       LIFECYCLE_PLAN_PROJECT_ID: ${LIFECYCLE_PLAN_PROJECT_ID:-}
       INGEST_RECOVERY_INTERVAL_MS: ${INGEST_RECOVERY_INTERVAL_MS:-30000}
       INGEST_RECOVERY_BATCH_SIZE: ${INGEST_RECOVERY_BATCH_SIZE:-1000}
+      REPLAY_INTERVAL_MS: ${REPLAY_INTERVAL_MS:-10000}
+      REPLAY_BATCH_SIZE: ${REPLAY_BATCH_SIZE:-50}
       # Deletes raw event objects once they are past their project's
       # retention (spec/raw-retention-intents-v1.md). Set to false to keep raw
       # events indefinitely.

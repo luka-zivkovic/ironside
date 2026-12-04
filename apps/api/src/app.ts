@@ -34,6 +34,7 @@ import { otlpRoutes } from "./routes/otlp.js";
 import { modelPricesRoutes } from "./routes/model-prices.js";
 import { projectQuotasRoutes, projectsRoutes } from "./routes/projects.js";
 import { rawEventsRoutes } from "./routes/raw-events.js";
+import { replaysRoutes } from "./routes/replays.js";
 import { tracesRoutes } from "./routes/traces.js";
 import { webhookRulesRoutes } from "./routes/webhooks.js";
 import { ownerAuthRoutes } from "./routes/owner-auth.js";
@@ -225,6 +226,7 @@ export function createApp(deps: AppDeps): Hono<AuthEnv> {
     })
   );
   ownerProject.route("/", ingestFailuresRoutes({ pool: deps.pgPool }));
+  ownerProject.route("/", replaysRoutes({ pool: deps.pgPool }));
   ownerProject.route("/", mediaReadRoutes({ pool: deps.pgPool, storage: deps.storage }));
   ownerProject.use(
     "/traces/:id/raw-events",

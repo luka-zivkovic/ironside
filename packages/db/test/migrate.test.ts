@@ -69,6 +69,10 @@ describe("runMigrations (postgres)", () => {
       {
         id: "0006_webhook_feed_cursors",
         checksum: "3be4a408cf2aa74fc17932d9ac549942f18433228f59e1f1b3635a3ccb9b6861"
+      },
+      {
+        id: "0007_ingest_replays",
+        checksum: "f2ccb511f96c186d2c1746ac6109bb883152696d0469445b09f10acee3e34664"
       }
     ]);
     expect((await pool.query("select to_regclass('api_keys') as table_name")).rows).toEqual([

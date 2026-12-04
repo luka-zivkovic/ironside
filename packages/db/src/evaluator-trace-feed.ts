@@ -331,6 +331,11 @@ export async function listEvaluatorImportRecoveryCandidates(
   return result.rows.map((row) => ({ projectId: row.project_id, source: row.source }));
 }
 
+/**
+ * Traces whose evaluator snapshot is being rewritten outside a pending raw
+ * reference: a pull import staged but not yet published, or a replayed batch
+ * holding its barrier (spec/replay-v1.md). Readers treat both as pending.
+ */
 export async function listPendingEvaluatorImportTraceIds(
   pool: Pool,
   projectId: string,
@@ -342,7 +347,11 @@ export async function listPendingEvaluatorImportTraceIds(
     `select trace_id
        from evaluator_import_trace_state
       where project_id = $1 and trace_id = any($2::text[])
-        and pending and publish_required`,
+        and pending and publish_required
+     union
+     select trace_id
+       from ingest_replay_barriers
+      where project_id = $1 and trace_id = any($2::text[])`,
     [projectId, uniqueTraceIds]
   );
   return new Set(result.rows.map((row) => row.trace_id));

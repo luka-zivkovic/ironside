@@ -47,6 +47,23 @@ export {
   type UpdateImportSourceInput
 } from "./import-sources.js";
 export {
+  createIngestReplay,
+  listIngestReplays,
+  getIngestReplay,
+  cancelIngestReplay,
+  claimDueIngestReplay,
+  checkpointIngestReplay,
+  releaseIngestReplay,
+  finishIngestReplay,
+  holdIngestReplayBarrier,
+  releaseIngestReplayBarrier,
+  listIngestReplayBarrier,
+  IngestReplayConflictError,
+  type IngestReplayRecord,
+  type ClaimedIngestReplay,
+  type IngestReplayProgress
+} from "./ingest-replays.js";
+export {
   recordIngestFailures,
   listIngestFailures,
   inspectIngestFailuresForObject,

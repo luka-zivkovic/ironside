@@ -12,12 +12,14 @@ import {
 import {
   getRawRetentionIntent,
   hasUnmaterializedEvaluatorScoreReceiptBatch,
+  holdIngestReplayBarrier,
   listEvaluatorPublishedTraceIdsForActivity,
   markEvaluatorScoreReceiptMaterialized,
   publishEvaluatorTraceActivities,
   publishTraceScoreActivity,
   recordIngestFailures,
   recordLangfuseFieldSentAt,
+  releaseIngestReplayBarrier,
   withLangfuseMergeLocks,
   withEvaluatorDataWriteFence,
   withRawRetentionObjectLock,
@@ -137,14 +139,49 @@ export async function recoverTerminalEvaluatorTraceRefs(
  * idempotency scheme for rows whose whole purpose is "look at me".
  */
 export function createIngestProcessor(deps: IngestProcessorDeps) {
+  const materializeBatch = createBatchMaterializer(deps);
   return async function processIngestBatch(job: Job<QueueMessage>): Promise<void> {
-    const { projectId, objectKey } = job.data;
+    await materializeBatch(job.data);
+  };
+}
+
+export interface MaterializeOptions {
+  /**
+   * Set when an owner's replay re-runs an already processed batch
+   * (spec/replay-v1.md). The batch's evaluator activity is published under
+   * `replay:<replayId>:<batchId>`, its traces sit behind a replay barrier
+   * while their rows are rewritten, and no pending-ingest intent is deleted.
+   */
+  replay?: { replayId: string };
+  /** The batch, when the caller already read it from `message.objectKey`. */
+  batch?: IngestBatch;
+}
+
+/** `retention` when raw retention has started or finished deleting the batch, which is then left alone. */
+export type MaterializeOutcome = "materialized" | "retention";
+
+/** Evaluator activity id of a batch materialized by a replay. */
+export function replayActivityId(replayId: string, batchId: string): string {
+  return `replay:${replayId}:${batchId}`;
+}
+
+/**
+ * The materialization step shared by live ingest jobs and replays: map one
+ * stored batch and write its rows, raw references and publications.
+ */
+export function createBatchMaterializer(deps: IngestProcessorDeps) {
+  return async function materializeBatch(
+    message: QueueMessage,
+    options: MaterializeOptions = {}
+  ): Promise<MaterializeOutcome> {
+    const { projectId, objectKey } = message;
+    const { replay } = options;
     const processUnlocked = async (): Promise<void> => {
-      const batch = (await deps.storage.getJson(objectKey)) as IngestBatch;
+      const batch = options.batch ?? ((await deps.storage.getJson(objectKey)) as IngestBatch);
 
     const failures: RecordIngestFailureInput[] = [];
     function deadLetter(eventId: string, source: string, eventType: string, error: string): void {
-      console.error(`[ingest] batch=${job.data.batchId} event=${eventId} skipped: ${error}`);
+      console.error(`[ingest] batch=${message.batchId} event=${eventId} skipped: ${error}`);
       failures.push({
         id: `ingfail_${ulid()}`,
         projectId,
@@ -264,6 +301,16 @@ export function createIngestProcessor(deps: IngestProcessorDeps) {
       const annotationOnlyRawRefs = rawRefs.filter((ref) => !snapshotTraceIds.has(ref.traceId));
 
       await withEvaluatorDataWriteFence(deps.pool, async () => {
+        // A replayed batch's refs are already applied and cannot become
+        // pending again, so its traces wait behind a replay barrier instead.
+        if (replay) {
+          await holdIngestReplayBarrier(deps.pool, {
+            projectId,
+            replayId: replay.replayId,
+            traceIds: [...snapshotTraceIds],
+            sourceActivityAt: batch.receivedAt
+          });
+        }
         // Mark only snapshot-affecting refs pending before domain rows become
         // visible. Existing complete traces therefore become conservatively
         // incomplete during the short write window. Score-only refs start applied
@@ -332,13 +379,20 @@ export function createIngestProcessor(deps: IngestProcessorDeps) {
             ...snapshotTraceIds
           ],
           sourceActivityAt: batch.receivedAt,
-          activityId: batch.batchId
+          activityId: replay ? replayActivityId(replay.replayId, batch.batchId) : batch.batchId
         });
 
         // Applied refs are written last. Until this succeeds evaluator detail
         // reads return 409 and the feed cursor remains retryable. A retry repeats
         // ClickHouse writes but does not mint another feed version.
         await insertRawEventRefs(deps.clickhouse, snapshotRawRefs, batch.receivedAt, true);
+        if (replay) {
+          await releaseIngestReplayBarrier(deps.pool, {
+            projectId,
+            replayId: replay.replayId,
+            traceIds: [...snapshotTraceIds]
+          });
+        }
       });
       await recordLangfuseFieldSentAt(deps.pool, projectId, merged.sentAt);
     });
@@ -351,7 +405,7 @@ export function createIngestProcessor(deps: IngestProcessorDeps) {
         // Best-effort only — the trace data inserted fine; a diagnostics
         // write must not fail the batch and trigger a full retry.
         console.error(
-          `[ingest] batch=${job.data.batchId} failed to persist ${failures.length} dead-letter rows:`,
+          `[ingest] batch=${message.batchId} failed to persist ${failures.length} dead-letter rows:`,
           error
         );
       }
@@ -360,26 +414,28 @@ export function createIngestProcessor(deps: IngestProcessorDeps) {
     // Removing the durable queue intent is the final commit point for this
     // batch. If deletion fails, let BullMQ retry: domain writes are
     // idempotent and leaving the marker behind correctly says recovery is
-    // still required. S3 DeleteObject is itself idempotent.
-      await deps.storage.delete(pendingIngestObjectKeyForRaw(objectKey));
+    // still required. S3 DeleteObject is itself idempotent. A replay has
+    // no intent of its own: one that exists belongs to the live job.
+      if (!replay) await deps.storage.delete(pendingIngestObjectKeyForRaw(objectKey));
     };
 
     if (deps.retentionExecutionEnabled !== true) {
       await processUnlocked();
-      return;
+      return "materialized";
     }
 
-    await withRawRetentionObjectLock(deps.pool, projectId, objectKey, async () => {
+    return await withRawRetentionObjectLock(deps.pool, projectId, objectKey, async () => {
       const retentionIntent = await getRawRetentionIntent(deps.pool, projectId, objectKey);
       if (retentionIntent?.state === "executing" || retentionIntent?.state === "complete") {
         // An executing intent has crossed the irreversible marker boundary;
         // a complete intent has deleted the raw object. Treat either as a
         // terminal no-op so a delayed/recovered queue job cannot resurrect
         // derived rows after retention. Pending cleanup remains idempotent.
-        await deps.storage.delete(pendingIngestObjectKeyForRaw(objectKey));
-        return;
+        if (!replay) await deps.storage.delete(pendingIngestObjectKeyForRaw(objectKey));
+        return "retention";
       }
       await processUnlocked();
+      return "materialized";
     });
   };
 }

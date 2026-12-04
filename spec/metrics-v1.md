@@ -56,6 +56,7 @@ The queue gauges are sampled at scrape time: prom-client's async `collect()` cal
 | `retention` | a `runRetention` pass | the pass throws |
 | `ingest-recovery` | an ingest recovery pass | the pass throws |
 | `raw-retention` | a raw retention sweep, only while raw retention is enabled | the sweep throws or reports any project or object error |
+| `replay` | a replay tick (`spec/replay-v1.md`) | the tick throws, such as a failed claim or checkpoint; a replay that ends `failed` is not an error |
 
 A failure recovering one abandoned evaluator import goes only to the scheduler's `onError`; a failed recovery query counts as an `import` error. See `spec/scheduler-v1.md` for where each run records its outcome.
 
@@ -75,5 +76,5 @@ A failure recovering one abandoned evaluator import goes only to the scheduler's
 - M9-02 added the API endpoint, the worker listener, and the request, batch, queue-depth and scheduler-run metrics.
 - The route label first fell back with `?? "unmatched"`, which never fired: Hono reports the middleware's own `/*` pattern for an unmatched request, so such requests were labeled `/*`. The middleware now maps `/*` to `unmatched`.
 - A bind failure on the worker's metrics port used to crash the worker, because the listener had no `error` handler. It now logs and continues.
-- Later features added `ironside_ingest_events_dead_lettered_total` (M9-03), `ironside_ingest_batches_recovered_total` (ingest recovery), `ironside_environment_registry_overflow_total` (observed environments), and the `environment-registry`, `ingest-recovery` and `raw-retention` scheduler subsystems.
+- Later features added `ironside_ingest_events_dead_lettered_total` (M9-03), `ironside_ingest_batches_recovered_total` (ingest recovery), `ironside_environment_registry_overflow_total` (observed environments), and the `environment-registry`, `ingest-recovery`, `raw-retention` and `replay` scheduler subsystems.
 - Still open: no alerting rules or dashboards are shipped. The Monitoring section of `docs/self-hosting.md` names the signals to watch: a sustained non-zero `ironside_ingest_queue_waiting` means add workers, and a rising `ironside_ingest_queue_failed` needs investigation.

@@ -602,12 +602,13 @@ echo "restored $COPY into $UUID; api and worker are stopped"
 3. Run `ironside-restore "$NEW" daily/<slug>/<stamp>`, or a `weekly` or
    `pre-update` copy. Coolify shows the Service as unhealthy until step 7.
 4. For a proof only, turn off every scheduled export, OTLP forward, webhook
-   and import in the copy. The worker would otherwise run the source's: a
-   forward without an auth header needs no secret, so it would send the
-   copy's traces to the source's collector.
+   and import in the copy, and cancel any raw batch replay still queued or
+   running. The worker would otherwise run the source's: a forward without an
+   auth header needs no secret, so it would send the copy's traces to the
+   source's collector, and a replay would rewrite the copy's rows.
 
    ```sh
-   echo "update export_configs set enabled = false; update otlp_forward_rules set enabled = false; update webhook_rules set enabled = false; update import_sources set enabled = false;" |
+   echo "update export_configs set enabled = false; update otlp_forward_rules set enabled = false; update webhook_rules set enabled = false; update import_sources set enabled = false; update ingest_replays set status = 'cancelled', finished_at = now() where status in ('queued', 'running');" |
      docker exec -i "postgres-$NEW" sh -c 'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
    ```
 
