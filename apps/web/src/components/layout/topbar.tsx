@@ -103,11 +103,3 @@ function MobileNavLink({ to, end, children }: { to: string; end?: boolean; child
     </NavLink>
   );
 }
-
-export function TopbarPill({ children }: { children: React.ReactNode }) {
-  return (
-    <div className="rounded-sm border border-rule bg-card px-2.5 py-1 font-mono text-[10px] uppercase tracking-[0.06em] text-ink-2">
-      {children}
-    </div>
-  );
-}

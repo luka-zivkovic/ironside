@@ -1,6 +1,15 @@
-import type { ClickHouseClient } from "@clickhouse/client";
+import type { ClickHouseClient, ClickHouseSettings } from "@clickhouse/client";
 import { fromClickHouseDateTime, toClickHouseDateTime } from "./datetime.js";
 import { chunkByParamBytes } from "./params.js";
+
+/** Limits for the retention reads below: each fails instead of scanning without bound. */
+const RETENTION_READ_SETTINGS = {
+  max_execution_time: 30,
+  max_threads: 2,
+  max_memory_usage: String(256 * 1024 * 1024),
+  max_rows_to_read: "5000000",
+  read_overflow_mode: "throw"
+} satisfies ClickHouseSettings;
 
 export interface RawEventRefInput {
   projectId: string;
@@ -144,13 +153,7 @@ async function getRetentionVisibleTraceIdChunk(
       limit {limit:UInt32}
     `,
     query_params: { projectId, traceIds, limit: traceIds.length + 1 },
-    clickhouse_settings: {
-      max_execution_time: 30,
-      max_threads: 2,
-      max_memory_usage: String(256 * 1024 * 1024),
-      max_rows_to_read: "5000000",
-      read_overflow_mode: "throw"
-    },
+    clickhouse_settings: RETENTION_READ_SETTINGS,
     format: "JSONEachRow"
   });
   const rows = await result.json<{ trace_id: string }>();
@@ -184,13 +187,7 @@ export async function getRawObjectRefSnapshot(
       limit {limit:UInt32}
     `,
     query_params: { projectId, objectKey, limit: limit + 1 },
-    clickhouse_settings: {
-      max_execution_time: 30,
-      max_threads: 2,
-      max_memory_usage: String(256 * 1024 * 1024),
-      max_rows_to_read: "5000000",
-      read_overflow_mode: "throw"
-    },
+    clickhouse_settings: RETENTION_READ_SETTINGS,
     format: "JSONEachRow"
   });
   const rows = await result.json<{
@@ -286,13 +283,7 @@ async function getRetentionExpiredTraceIdChunk(
       limit {limit:UInt32}
     `,
     query_params: { projectId, traceIds, limit: traceIds.length + 1 },
-    clickhouse_settings: {
-      max_execution_time: 30,
-      max_threads: 2,
-      max_memory_usage: String(256 * 1024 * 1024),
-      max_rows_to_read: "5000000",
-      read_overflow_mode: "throw"
-    },
+    clickhouse_settings: RETENTION_READ_SETTINGS,
     format: "JSONEachRow"
   });
   const rows = await result.json<{ trace_id: string }>();
@@ -336,13 +327,7 @@ export async function hasPendingRawObjectRefs(
       limit 1
     `,
     query_params: { projectId, objectKey },
-    clickhouse_settings: {
-      max_execution_time: 30,
-      max_threads: 2,
-      max_memory_usage: String(256 * 1024 * 1024),
-      max_rows_to_read: "5000000",
-      read_overflow_mode: "throw"
-    },
+    clickhouse_settings: RETENTION_READ_SETTINGS,
     format: "JSONEachRow"
   });
   return (await result.json<{ pending: number }>()).length > 0;

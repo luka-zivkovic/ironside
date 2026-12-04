@@ -130,13 +130,6 @@ export async function listWebhookRules(pool: Pool, projectId: string): Promise<W
   return result.rows.map(ruleFromRow);
 }
 
-export async function listEnabledWebhookRules(pool: Pool): Promise<WebhookRule[]> {
-  const result = await pool.query<WebhookRuleRow>(
-    `select ${RULE_COLUMNS} from webhook_rules where enabled = true order by id asc`
-  );
-  return result.rows.map(ruleFromRow);
-}
-
 export interface UpdateWebhookRuleInput {
   enabled?: boolean;
   pollIntervalSeconds?: number;

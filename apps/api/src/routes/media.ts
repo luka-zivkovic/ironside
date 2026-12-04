@@ -137,10 +137,3 @@ export function mediaReadRoutes(deps: MediaDeps): Hono<AuthEnv> {
 
   return app;
 }
-
-export function mediaRoutes(deps: MediaDeps): Hono<AuthEnv> {
-  const app = new Hono<AuthEnv>();
-  app.route("/", mediaUploadRoutes(deps));
-  app.route("/", mediaReadRoutes(deps));
-  return app;
-}

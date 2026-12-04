@@ -117,13 +117,6 @@ export async function listOtlpForwardRules(pool: Pool, projectId: string): Promi
   return result.rows.map(fromRow);
 }
 
-export async function listEnabledOtlpForwardRules(pool: Pool): Promise<OtlpForwardRule[]> {
-  const result = await pool.query<OtlpForwardRuleRow>(
-    `select *, ${FEED_CURSOR_COLUMNS} from otlp_forward_rules where enabled = true order by id asc`
-  );
-  return result.rows.map(fromRow);
-}
-
 export interface UpdateOtlpForwardRuleInput {
   enabled?: boolean;
   pollIntervalSeconds?: number;
