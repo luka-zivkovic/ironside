@@ -54,7 +54,7 @@ canonical request instead.
 
 **Observation**: `id, traceId, projectId, parentObservationId?, type: "span"|"generation"|"event", name?, startTime, endTime?, level?: "debug"|"default"|"warning"|"error", statusMessage?, model?, modelParameters?: Record<string, string|number|boolean|null>, input?, output?, usageDetails?: Record<string, number>, costDetails?: Record<string, number>, completionStartTime?, metadata`.
 
-**Score**: `id, projectId, traceId, observationId?, name, dataType: "numeric"|"categorical"|"boolean", value?: number, stringValue?, source: "api"|"eval"|"annotation", comment?, timestamp?, metadata` (at least one of `value` and `stringValue`).
+**Score**: `id, projectId, traceId, observationId?, name, dataType: "numeric"|"categorical"|"boolean", value?: number, stringValue?, source: "api"|"eval"|"annotation"|"feedback", comment?, timestamp?, metadata` (at least one of `value` and `stringValue`).
 
 Rules:
 - Upsert semantics: same id twice = update (ClickHouse ReplacingMergeTree handles dedup by event timestamp). A record is a trace by id, or an observation or score by trace id and id.

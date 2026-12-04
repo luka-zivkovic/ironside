@@ -1,6 +1,6 @@
 import type { TraceScore } from "@ironside/shared/browser";
 import { describe, expect, it } from "vitest";
-import { formatScoreValue, observationNames, scoreSourceLabel } from "../src/lib/trace-scores.js";
+import { formatScoreValue, observationNames, scoreSourceLabel, splitFeedback } from "../src/lib/trace-scores.js";
 
 function score(overrides: Partial<TraceScore>): TraceScore {
   return {
@@ -24,6 +24,7 @@ describe("scoreSourceLabel", () => {
   it("labels each origin", () => {
     expect(scoreSourceLabel(score({ origin: "native" }))).toBe("Native");
     expect(scoreSourceLabel(score({ origin: "manual", source: "annotation" }))).toBe("Manual");
+    expect(scoreSourceLabel(score({ origin: "feedback", source: "feedback" }))).toBe("Feedback");
     expect(scoreSourceLabel(score({ origin: "import", importSource: "langfuse" }))).toBe("Import · LangFuse");
     expect(scoreSourceLabel(score({ origin: "import", importSource: "langsmith" }))).toBe("Import · LangSmith");
     expect(scoreSourceLabel(score({ origin: "evaluator", evaluatorProvider: "rubrist" }))).toBe("Rubrist");
@@ -73,5 +74,19 @@ describe("observationNames", () => {
       ["leaf", null],
       ["root", "root-span"]
     ]);
+  });
+});
+
+describe("splitFeedback", () => {
+  it("separates end-user feedback from other scores and keeps their order", () => {
+    const scores = [
+      score({ id: "a", origin: "native" }),
+      score({ id: "b", origin: "feedback", source: "feedback" }),
+      score({ id: "c", origin: "evaluator", source: "eval", evaluatorProvider: "rubrist" }),
+      score({ id: "d", origin: "feedback", source: "feedback" })
+    ];
+    const { feedback, other } = splitFeedback(scores);
+    expect(feedback.map((s) => s.id)).toEqual(["b", "d"]);
+    expect(other.map((s) => s.id)).toEqual(["a", "c"]);
   });
 });

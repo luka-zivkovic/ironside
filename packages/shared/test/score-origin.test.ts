@@ -21,6 +21,14 @@ describe("scoreOrigin", () => {
     );
   });
 
+  it("marks end-user feedback as feedback, after the import rule", () => {
+    expect(scoreOrigin({ source: "feedback", importSource: null, metadata: {} })).toBe("feedback");
+    expect(
+      scoreOrigin({ source: "feedback", importSource: null, metadata: { evaluatorProvider: "rubrist" } })
+    ).toBe("feedback");
+    expect(scoreOrigin({ source: "feedback", importSource: "langsmith", metadata: {} })).toBe("import");
+  });
+
   it("marks annotations as manual and everything else as native", () => {
     expect(scoreOrigin({ source: "annotation", importSource: null, metadata: {} })).toBe("manual");
     expect(scoreOrigin({ source: "api", importSource: null, metadata: {} })).toBe("native");

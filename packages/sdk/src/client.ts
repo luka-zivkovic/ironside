@@ -1,7 +1,9 @@
 import { ulid } from "ulid";
 import { EventBatcher, type BatcherOptions } from "./batcher.js";
+import { createFeedbackToken, type FeedbackTokenOptions } from "./feedback.js";
 import type {
   EndObservationOptions,
+  FeedbackOptions,
   ScoreOptions,
   StartGenerationOptions,
   StartSpanOptions,
@@ -72,6 +74,14 @@ export interface IronsideClient {
    * network (the ref doesn't exist until the server has the bytes).
    */
   uploadMedia(options: UploadMediaOptions): Promise<UploadedMedia>;
+  /**
+   * Signs a short-lived token that lets a browser send end-user feedback for
+   * one trace with `sendFeedback()`, without the API key. Offline: no
+   * request is made. Needs an Ingest credential as `apiKey`.
+   */
+  feedbackToken(options: FeedbackTokenOptions): Promise<string>;
+  /** Records end-user feedback the app's server received itself, as a score with source `feedback`. */
+  feedback(options: FeedbackOptions): void;
   /** Sends buffered events now and waits at most `flushTimeoutMs` for delivery; undelivered events keep retrying in the background. */
   flush(): Promise<void>;
   /** Stops background flushing and sends any remaining buffered events, waiting at most `shutdownTimeoutMs` for sends and retries. Call before process exit. */
@@ -195,6 +205,33 @@ export function init(options: IronsideClientOptions): IronsideClient {
   const host = options.host.replace(/\/$/, "");
 
   return {
+    feedbackToken: (tokenOptions: FeedbackTokenOptions) => createFeedbackToken(options.apiKey, tokenOptions),
+
+    feedback(feedbackOptions: FeedbackOptions) {
+      // A boolean is a thumbs rating: 1 or 0, with its string for the viewer,
+      // as the API's feedback route stores it.
+      const value =
+        typeof feedbackOptions.value === "boolean"
+          ? { dataType: "boolean", value: feedbackOptions.value ? 1 : 0, stringValue: String(feedbackOptions.value) }
+          : feedbackOptions.value !== undefined
+            ? { dataType: "numeric", value: feedbackOptions.value }
+            : { dataType: "categorical", stringValue: feedbackOptions.stringValue };
+      batcher.enqueue({
+        type: "score-upsert",
+        body: {
+          id: feedbackOptions.id ?? ulid(),
+          traceId: feedbackOptions.traceId,
+          ...(feedbackOptions.observationId && { observationId: feedbackOptions.observationId }),
+          name: feedbackOptions.name,
+          ...value,
+          source: "feedback",
+          ...(feedbackOptions.comment && { comment: feedbackOptions.comment }),
+          timestamp: new Date().toISOString(),
+          metadata: feedbackOptions.metadata ?? {}
+        }
+      });
+    },
+
     async uploadMedia(uploadOptions: UploadMediaOptions): Promise<UploadedMedia> {
       const body =
         uploadOptions.data instanceof ArrayBuffer

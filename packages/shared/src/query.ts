@@ -149,11 +149,11 @@ export type TraceTreeResponse = z.infer<typeof traceTreeResponseSchema>;
 
 /**
  * Where a score came from, as the viewer labels it. Stored scores only carry
- * `source` (api, eval, annotation) and, for pull imports, `import_source`;
- * evaluator writeback (`POST /api/v1/evaluator/scores`) is told apart by the
- * `evaluatorProvider` metadata that route always sets.
+ * `source` (api, eval, annotation, feedback) and, for pull imports,
+ * `import_source`; evaluator writeback (`POST /api/v1/evaluator/scores`) is
+ * told apart by the `evaluatorProvider` metadata that route always sets.
  */
-export const scoreOriginSchema = z.enum(["native", "manual", "import", "evaluator"]);
+export const scoreOriginSchema = z.enum(["native", "manual", "import", "evaluator", "feedback"]);
 export type ScoreOrigin = z.infer<typeof scoreOriginSchema>;
 
 export function scoreOrigin(score: {
@@ -162,6 +162,7 @@ export function scoreOrigin(score: {
   metadata: Record<string, string>;
 }): ScoreOrigin {
   if (score.importSource) return "import";
+  if (score.source === "feedback") return "feedback";
   if (score.source === "eval" && score.metadata.evaluatorProvider) return "evaluator";
   if (score.source === "annotation") return "manual";
   return "native";
@@ -176,7 +177,7 @@ export const traceScoreSchema = z.object({
   /** Numeric value; null for categorical scores, whose value is `stringValue`. */
   value: z.number().nullable(),
   stringValue: z.string().nullable(),
-  /** The stored source: api, eval or annotation. */
+  /** The stored source: api, eval, annotation or feedback. */
   source: z.string(),
   /** langfuse or langsmith for a pulled score, otherwise null. */
   importSource: z.string().nullable(),

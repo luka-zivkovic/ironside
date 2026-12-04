@@ -206,6 +206,59 @@ describe("trace scores", () => {
     expect(html).not.toContain("imported-quality");
   });
 
+  it("lists end-user feedback in its own group above the other scores", () => {
+    const feedback = [
+      score({
+        id: "fb_thumbs",
+        name: "thumbs",
+        dataType: "boolean",
+        value: 0,
+        stringValue: "false",
+        source: "feedback",
+        origin: "feedback",
+        comment: "missed the question"
+      }),
+      score({
+        id: "fb_child",
+        name: "rating",
+        observationId: "child",
+        value: 4,
+        source: "feedback",
+        origin: "feedback"
+      })
+    ];
+    const html = render(null, { ...trace(), scores: [...scores, ...feedback] });
+
+    expect(html).toContain('aria-label="Feedback"');
+    expect(html).toContain('aria-label="Scores"');
+    const feedbackList = html.slice(html.indexOf('aria-label="Feedback"'), html.indexOf('aria-label="Scores"'));
+    const scoreList = html.slice(html.indexOf('aria-label="Scores"'));
+    // Feedback comes first and holds only feedback, each labelled, valued and targeted as other scores are.
+    expect(feedbackList.match(/<li /g)).toHaveLength(2);
+    expect(feedbackList).toContain("thumbs");
+    expect(feedbackList).toContain("false");
+    expect(feedbackList).toContain("missed the question");
+    expect(feedbackList).toContain(">Feedback<");
+    expect(feedbackList).toContain("Observation child · child");
+    expect(feedbackList).not.toContain("helpfulness");
+    expect(scoreList.match(/<li /g)).toHaveLength(4);
+    expect(scoreList).not.toContain(">Feedback<");
+
+    const onlyFeedback = render(null, { ...trace(), scores: feedback });
+    expect(onlyFeedback).toContain('aria-label="Feedback"');
+    expect(onlyFeedback).not.toContain('aria-label="Scores"');
+    expect(onlyFeedback).not.toContain("This trace has no scores.");
+
+    const selected = renderToStaticMarkup(
+      createElement(ObservationDetail, { node: observation("child"), traceScores: [...scores, ...feedback] })
+    );
+    expect(selected).toContain('aria-label="Feedback"');
+    expect(selected).toContain("rating");
+    expect(selected).toContain('aria-label="Scores"');
+    expect(selected).toContain("faithfulness");
+    expect(selected).not.toContain("thumbs");
+  });
+
   it("shows no score list for an observation without scores", () => {
     const html = renderToStaticMarkup(
       createElement(ObservationDetail, { node: observation("parent"), traceScores: scores })

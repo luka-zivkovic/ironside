@@ -412,6 +412,15 @@ export async function resolveMachineCredential(
   return resolved;
 }
 
+/**
+ * True while a revocation's sentinel is cached for this hash. A lookup that
+ * bypasses resolveMachineCredential (feedback tokens find their credential
+ * by prefix) checks it so a revocation still in flight wins.
+ */
+export async function isMachineCredentialRevocationPending(redis: Redis, tokenHash: string): Promise<boolean> {
+  return (await redis.get(`${CACHE_PREFIX}${tokenHash}`)) === REVOKED_SENTINEL;
+}
+
 export const __testing = {
   CACHE_PREFIX,
   REVOKED_SENTINEL

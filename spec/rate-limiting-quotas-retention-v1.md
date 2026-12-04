@@ -31,6 +31,7 @@ These machine write routes share one project budget:
 Other routes:
 
 - The owner-session raw-event lookup, `GET /api/v1/projects/:projectId/traces/:id/raw-events`, has its own limit of 30 requests per minute per project (key `ratelimit:raw-events:{projectId}:{window}`). It ignores the project's `rateLimitPerMinute` override and does not share the write budget, because one lookup can fan out into many object-storage reads.
+- Browser feedback, `POST /api/v1/feedback`, counts under its own key `ratelimit:feedback:{projectId}:{window}` with the same limit (the project's override or the platform default), so browsers cannot spend the write budget. It also caps each trace at 20 distinct feedback scores per 24 hours (`spec/feedback-v1.md`).
 - Other owner-session routes and the machine read routes (`/api/public/traces`, `/api/v1/evaluator/context`, `/api/v1/evaluator/traces`) are not rate limited.
 - Owner setup, login and recovery have a separate per-address limiter, `AUTH_RATE_LIMIT_PER_15_MINUTES` (`spec/owner-auth-v1.md`).
 

@@ -18,7 +18,13 @@ import {
   treeShareFromPointer
 } from "@/lib/trace-layout";
 import { flattenVisibleObservations, traceTreeCommand } from "@/lib/trace-tree-nav";
-import { formatScoreValue, observationNames, scoreSourceLabel, scoresForObservation } from "@/lib/trace-scores";
+import {
+  formatScoreValue,
+  observationNames,
+  scoreSourceLabel,
+  scoresForObservation,
+  splitFeedback
+} from "@/lib/trace-scores";
 import { cn, formatDurationMs, formatTimestamp } from "@/lib/utils";
 import { useActiveProject } from "@/lib/projects";
 
@@ -439,7 +445,7 @@ export function ObservationDetail({ node, traceScores }: { node: ObservationNode
       <DetailRow label="Start" value={formatTimestamp(node.startTime)} />
       <DetailRow label="End" value={node.endTime ? formatTimestamp(node.endTime) : "—"} />
       <DetailRow label="Model" value={node.model ?? "—"} />
-      {scores.length > 0 ? <ScoreList scores={scores} /> : null}
+      <ScoreGroups scores={scores} />
       {Object.keys(node.usageDetails).length > 0 ? (
         <DetailBlock label="Usage" value={node.usageDetails} />
       ) : null}
@@ -468,7 +474,7 @@ function TraceDetail({ trace }: { trace: TraceDetailResponse }) {
         </div>
       ) : null}
       {trace.scores.length > 0 ? (
-        <ScoreList scores={trace.scores} targetNames={observationNames(trace.observations)} />
+        <ScoreGroups scores={trace.scores} targetNames={observationNames(trace.observations)} />
       ) : (
         <DetailRow label="Scores" value="This trace has no scores." />
       )}
@@ -480,21 +486,43 @@ function TraceDetail({ trace }: { trace: TraceDetailResponse }) {
 }
 
 /**
- * A trace's or an observation's scores. With `targetNames` (the trace
- * view), each score also says whether it belongs to the trace or to which
- * observation; an id missing from the tree is shown as is.
+ * End-user feedback in its own group above every other score
+ * (spec/feedback-v1.md). A group with nothing in it is left out.
  */
-function ScoreList({
+function ScoreGroups({
   scores,
   targetNames
 }: {
   scores: TraceScore[];
   targetNames?: ReadonlyMap<string, string | null>;
 }) {
+  const { feedback, other } = splitFeedback(scores);
+  return (
+    <>
+      {feedback.length > 0 ? <ScoreList title="Feedback" scores={feedback} targetNames={targetNames} /> : null}
+      {other.length > 0 ? <ScoreList title="Scores" scores={other} targetNames={targetNames} /> : null}
+    </>
+  );
+}
+
+/**
+ * A trace's or an observation's scores. With `targetNames` (the trace
+ * view), each score also says whether it belongs to the trace or to which
+ * observation; an id missing from the tree is shown as is.
+ */
+function ScoreList({
+  title,
+  scores,
+  targetNames
+}: {
+  title: string;
+  scores: TraceScore[];
+  targetNames?: ReadonlyMap<string, string | null> | undefined;
+}) {
   return (
     <div className="flex min-w-0 flex-col gap-0.5">
-      <span className="eyebrow">Scores</span>
-      <ul className="min-w-0 overflow-hidden rounded-sm border border-rule-soft bg-card-2" aria-label="Scores">
+      <span className="eyebrow">{title}</span>
+      <ul className="min-w-0 overflow-hidden rounded-sm border border-rule-soft bg-card-2" aria-label={title}>
         {scores.map((score) => (
           <li
             key={score.id}

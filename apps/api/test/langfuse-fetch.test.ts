@@ -332,6 +332,29 @@ describe("GET /api/public/traces/:id (LangFuse-shaped detail)", () => {
     expect(score.comment).toBe("solid");
   });
 
+  it("reads end-user feedback as an API score, a source LangFuse clients know", async () => {
+    const feedback: Score = {
+      id: `fb_${ulid()}`,
+      projectId,
+      traceId: traceC.id,
+      name: "thumbs",
+      dataType: "boolean",
+      value: 1,
+      stringValue: "true",
+      source: "feedback",
+      timestamp: T0,
+      metadata: {}
+    };
+    await insertScores(clickhouse, [feedback], { eventTs: new Date().toISOString() });
+
+    const res = await get(`/api/public/traces/${traceC.id}`);
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { scores: Record<string, unknown>[] };
+    const read = body.scores.find((score) => score.id === feedback.id);
+    expect(read?.source).toBe("API");
+    expect(read?.dataType).toBe("BOOLEAN");
+  });
+
   it("404s for an unknown trace id", async () => {
     const res = await get(`/api/public/traces/trace_${ulid()}`);
     expect(res.status).toBe(404);

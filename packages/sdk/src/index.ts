@@ -13,8 +13,11 @@ export type {
   StartSpanOptions,
   StartGenerationOptions,
   EndObservationOptions,
-  ScoreOptions
+  ScoreOptions,
+  FeedbackOptions
 } from "./types.js";
+export { sendFeedback, FEEDBACK_TOKEN_MAX_TTL_SECONDS } from "./feedback.js";
+export type { FeedbackTokenOptions, SendFeedbackOptions, FeedbackResult } from "./feedback.js";
 
 export { wrapOpenAI } from "./wrappers/openai.js";
 export type { WrapOpenAIOptions } from "./wrappers/openai.js";

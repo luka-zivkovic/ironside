@@ -66,7 +66,10 @@ services, say which tests you did not run.
   [`spec/project-session-routing-v1.md`](./spec/project-session-routing-v1.md).
   Only owner auth (`/api/auth`), `/health`, `/metrics`,
   `/api/v1/viewer-config`, and the organization's project list
-  (`/api/v1/projects`) sit outside a project.
+  (`/api/v1/projects`) sit outside a project. Browser feedback
+  (`POST /api/v1/feedback`) has no session or machine credential: a signed
+  feedback token fixes its project and trace
+  ([`spec/feedback-v1.md`](./spec/feedback-v1.md)).
 - **Outbound calls to user-given URLs go through
   [`apps/worker/src/lib/ssrf-guard.ts`](./apps/worker/src/lib/ssrf-guard.ts).**
   Webhooks and OTLP forwards always use it, and so must any new destination a

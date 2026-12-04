@@ -19,6 +19,7 @@ import {
 } from "./middleware/owner-session.js";
 import { rateLimit } from "./middleware/rate-limit.js";
 import { exportsRoutes } from "./routes/exports.js";
+import { feedbackRoutes } from "./routes/feedback.js";
 import { forwardsRoutes } from "./routes/forwards.js";
 import { importSourcesRoutes } from "./routes/import-sources.js";
 import { ingestFailuresRoutes } from "./routes/ingest-failures.js";
@@ -86,6 +87,8 @@ export const MAX_REQUEST_BODY_BYTES = 10 * 1024 * 1024;
 // keeping a scripted loop from turning into an object-storage bill.
 const RAW_EVENTS_RATE_LIMIT_PER_MINUTE = 30;
 
+const FEEDBACK_PATH = "/api/v1/feedback";
+
 export function createApp(deps: AppDeps): Hono<AuthEnv> {
   const app = new Hono<AuthEnv>();
 
@@ -107,17 +110,25 @@ export function createApp(deps: AppDeps): Hono<AuthEnv> {
   // Owner sessions use HttpOnly cookies. Credentialed CORS remains locked to
   // the exact configured web origins; state-changing session routes add their
   // own Origin + Fetch Metadata checks below. Bearer clients are unaffected.
-  app.use(
-    "*",
-    cors({
-      origin: deps.webOrigins,
-      allowHeaders: ["Content-Type", "Authorization"],
-      // Every method a browser route uses; model prices are replaced with PUT.
-      allowMethods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-      credentials: true,
-      maxAge: 600
-    })
-  );
+  const ownerCors = cors({
+    origin: deps.webOrigins,
+    allowHeaders: ["Content-Type", "Authorization"],
+    // Every method a browser route uses; model prices are replaced with PUT.
+    allowMethods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    credentials: true,
+    maxAge: 600
+  });
+  // End-user feedback comes from customers' own pages on any origin. It
+  // carries a signed feedback token and never a cookie, so it alone gets a
+  // public, credential-less policy (spec/feedback-v1.md).
+  const feedbackCors = cors({
+    origin: "*",
+    allowHeaders: ["Content-Type"],
+    allowMethods: ["POST", "OPTIONS"],
+    credentials: false,
+    maxAge: 600
+  });
+  app.use("*", (c, next) => (c.req.path === FEEDBACK_PATH ? feedbackCors(c, next) : ownerCors(c, next)));
 
   app.get("/health", async (c) => {
     const report = await checkHealth(deps);
@@ -239,6 +250,20 @@ export function createApp(deps: AppDeps): Hono<AuthEnv> {
   v1.use("/media/*", rateLimit(deps.redis, rateLimitOptions));
   v1.route("/", mediaUploadRoutes({ pool: deps.pgPool, storage: deps.storage }));
   app.route("/api/v1", v1);
+
+  // End-user feedback: no machine credential and no session. A feedback
+  // token signed by an Ingest credential binds the request to that
+  // credential's project and to one trace (spec/feedback-v1.md).
+  app.route(
+    "/api/v1",
+    feedbackRoutes({
+      pool: deps.pgPool,
+      redis: deps.redis,
+      storage: deps.storage,
+      queue: deps.queue,
+      defaultRateLimitPerMinute: deps.defaultRateLimitPerMinute
+    })
+  );
 
   const v1Ingest = new Hono<AuthEnv>();
   v1Ingest.use("/ingest/*", machineAuth(deps.pgPool, deps.redis, "ingest"));
