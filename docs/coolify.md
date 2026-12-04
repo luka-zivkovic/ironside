@@ -804,15 +804,11 @@ time the provider stores with each file does.
      Next let only the new proxy's account and yours order certificates for
      the domain, with CAA records (RFC 8657). The new proxy registers its
      account when it first orders a certificate, once the domain points at
-     it; if `https://<domain>` still serves Traefik's default certificate,
-     restart the new server's proxy in Coolify. Read the new proxy's account
-     URL and its certificate's serial on the new server, and your own
-     account's URL with `certbot show_account` (run `certbot register` first
-     if you have none):
+     it. Read that account's URL on the new server, and your own with
+     `certbot show_account` (run `certbot register` first if you have none):
 
      ```sh
      ssh root@<new server> cat /data/coolify/proxy/acme.json | jq -r '.[].Account.Registration.uri'
-     ssh root@<new server> cat /data/coolify/proxy/acme.json | jq -r '.[].Certificates[]? | select(.domain.main == "<domain>") | .certificate' | base64 -d | openssl x509 -noout -serial
      certbot show_account
      ```
 
@@ -826,16 +822,26 @@ time the provider stores with each file does.
      <domain>. CAA 0 issuewild ";"
      ```
 
-     A CA must check them before it issues, so no other account and no other
-     CA can order a certificate for the domain, and nobody a wildcard. Keep
-     them. If the proxy's account changes, as when the instance moves to
-     another server or its `acme.json` is lost, put the new account's URL in
-     the first record before the proxy next renews, or it cannot renew. A CA
-     may still issue on a validation up to 8 hours old without checking CAA
-     again, and a resolver that cached no CAA record keeps that answer for
-     the negative-caching time, the last field of the zone's SOA record. Wait
-     until 8 hours have passed since you cut the old server off in step 1,
-     and that time since you published the records.
+     If `https://<domain>` still serves Traefik's default certificate, as
+     when CAA records from an earlier move refused the new proxy's order,
+     restart the new server's proxy in Coolify once the records resolve.
+     Then note the serial of the new proxy's certificate:
+
+     ```sh
+     ssh root@<new server> cat /data/coolify/proxy/acme.json | jq -r '.[].Certificates[]? | select(.domain.main == "<domain>") | .certificate' | base64 -d | openssl x509 -noout -serial
+     ```
+
+     A CA must check the records before it issues, so no other account and
+     no other CA can order a certificate for the domain, and nobody a
+     wildcard. Keep them. When the domain later moves to another server, or
+     the proxy's `acme.json` is lost, the new proxy's first order is refused
+     until its account's URL replaces the old one in the first record, as
+     above. A CA may still issue on a validation up to 8 hours old without
+     checking CAA again, and a resolver keeps the CAA answer it cached until
+     that answer's TTL ends: the TTL of the records you replaced or, if there
+     were none, the negative-caching time, the last field of the zone's SOA
+     record. Wait until 8 hours have passed since you cut the old server off
+     in step 1, and that TTL since you published the records.
 
      Then revoke every other unexpired certificate, whenever it was issued,
      by proving control of the domain. This lists them, with the download

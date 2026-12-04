@@ -591,7 +591,12 @@ describe("Managed-instance runbook in docs/coolify.md", () => {
       '<domain>. CAA 0 issuewild ";"'
     ]);
     expect(replace).toContain("ssh root@<new server> cat /data/coolify/proxy/acme.json | jq -r '.[].Account.Registration.uri'");
-    expect(replace).toContain("put the new account's URL in the first record before the proxy next renews");
+    expect(replace).toContain("the new proxy's first order is refused until its account's URL replaces the old one in the first record");
+    // Resolvers may keep answering with the records replaced, or with none,
+    // until that answer's TTL ends.
+    expect(replace).toContain(
+      "the TTL of the records you replaced or, if there were none, the negative-caching time, the last field of the zone's SOA record. Wait until 8 hours have passed since you cut the old server off in step 1, and that TTL since you published the records."
+    );
 
     // The old account is deactivated, the records are published and the CAA
     // recheck time has passed before crt.sh is searched and certificates are
