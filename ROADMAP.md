@@ -27,6 +27,8 @@ below are complete.
 - Scheduled S3-compatible exports, OTLP forwarding, and signed webhooks.
 - Quotas, retention planning, dead-letter visibility, metrics, and recovery
   paths for pending ingest.
+- Owner-requested replays of chosen raw batches through the processing
+  pipeline, so stored traces pick up mapper fixes.
 - A Docker Compose self-hosting path covering the API, worker, web app,
   Postgres, ClickHouse, Redis, and MinIO.
 
@@ -47,8 +49,6 @@ below are complete.
 
 ## Planned follow-ups
 
-- Replay jobs that re-enqueue selected immutable raw batches through the
-  normal processing pipeline.
 - Broader SDK coverage.
 - Additional export formats and operational controls in the web interface.
 - More interoperability fixtures for OpenTelemetry semantic conventions and

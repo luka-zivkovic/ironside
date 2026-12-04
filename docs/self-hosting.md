@@ -124,6 +124,8 @@ All configuration is environment variables, set directly on the `api`/`worker` s
 | `METRICS_PORT` | `9464` | Port for the worker's dedicated `/metrics` listener (the worker has no other HTTP surface) |
 | `INGEST_RECOVERY_INTERVAL_MS` | `30000` | How often the worker reconciles durable pending-ingest intents back into Redis after queue loss |
 | `INGEST_RECOVERY_BATCH_SIZE` | `1000` | Maximum pending intents examined in one recovery pass; persisted scan cycles advance later passes and force fair revisitation |
+| `REPLAY_INTERVAL_MS` | `10000` | How often the worker runs owner-requested raw batch replays, and how long a replay waits before it is claimed again (`IRONSIDE_REPLAY_INTERVAL_MS` in the self-host bundle; [`spec/replay-v1.md`](../spec/replay-v1.md)) |
+| `REPLAY_BATCH_SIZE` | `50` | Batches of one replay processed per claim (`IRONSIDE_REPLAY_BATCH_SIZE` in the self-host bundle). With the defaults a project replays at most 300 batches a minute, however many workers run, and never more than its `rateLimitPerMinute` override |
 | `DEFAULT_RETENTION_DAYS` | `90` | Default logical retention window for projects without a per-project override |
 | `RETENTION_INTERVAL_MS` | `21600000` | Interval between ClickHouse retention passes (6 hours by default) |
 | `LIFECYCLE_PLAN_SCAN_LIMIT` | `100000` | Maximum objects examined in each pending/failed prefix and, separately, across all included projects' raw prefixes; incomplete scans stay visibly incomplete |

@@ -13,3 +13,4 @@ export * from "./environment.js";
 export * from "./evaluator.js";
 export * from "./address-guard.js";
 export * from "./feedback.js";
+export * from "./replay.js";

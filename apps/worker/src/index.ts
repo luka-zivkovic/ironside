@@ -10,10 +10,12 @@ import { Pool } from "pg";
 import { loadConfig } from "./config.js";
 import { createWorkerMetrics } from "./metrics.js";
 import {
+  createBatchMaterializer,
   createIngestProcessor,
   recoverTerminalEvaluatorTraceRefs,
   settlePublishedEvaluatorTraceRefs
 } from "./processors/ingest.js";
+import { startReplayLoop } from "./replay/replay-runner.js";
 import { startPendingIngestRecovery } from "./recovery/recovery-loop.js";
 import { startRawRetentionSweep } from "./retention/raw-retention-sweep.js";
 import { verifyPendingIngestStorage } from "./recovery/storage-permissions.js";
@@ -36,21 +38,19 @@ await verifyPendingIngestStorage(storage);
 const queue = createIngestQueue(config.redisUrl);
 const metrics = createWorkerMetrics(queue);
 
-const worker = createIngestWorker(
-  config.redisUrl,
-  createIngestProcessor({
-    storage,
-    clickhouse,
-    pool: pgPool,
-    // Always on, whatever RAW_RETENTION_EXECUTION_ENABLED says: an intent a
-    // worker already started executing must never have its batch
-    // re-materialized, even after deletion is switched off.
-    retentionExecutionEnabled: true,
-    onDeadLetter: (count) => metrics.eventsDeadLettered.inc(count),
-    onEnvironmentRegistryOverflow: (count) =>
-      metrics.environmentRegistryOverflow.inc({ source: "live" }, count)
-  })
-);
+const processorDeps = {
+  storage,
+  clickhouse,
+  pool: pgPool,
+  // Always on, whatever RAW_RETENTION_EXECUTION_ENABLED says: an intent a
+  // worker already started executing must never have its batch
+  // re-materialized, even after deletion is switched off.
+  retentionExecutionEnabled: true,
+  onDeadLetter: (count: number) => metrics.eventsDeadLettered.inc(count),
+  onEnvironmentRegistryOverflow: (count: number) =>
+    metrics.environmentRegistryOverflow.inc({ source: "live" }, count)
+};
+const worker = createIngestWorker(config.redisUrl, createIngestProcessor(processorDeps));
 
 worker.on("completed", (job) => {
   metrics.batchesProcessed.inc();
@@ -142,6 +142,29 @@ console.log(
     : "ironside-worker: raw retention disabled (RAW_RETENTION_EXECUTION_ENABLED is not true); raw events are kept"
 );
 
+// Owner-requested replays of raw batches, outside the ingest queue so live
+// batches never wait behind them; see spec/replay-v1.md.
+const replays = startReplayLoop({
+  pool: pgPool,
+  clickhouse,
+  storage,
+  materializeBatch: createBatchMaterializer(processorDeps),
+  defaultRetentionDays: config.defaultRetentionDays,
+  batchSize: config.replayBatchSize,
+  intervalMs: config.replayIntervalMs,
+  onResult: (result) => {
+    if (result.claimed > 0) {
+      console.log(`[replay] claimed=${result.claimed} replayed=${result.replayed} skipped=${result.skipped}`);
+    }
+    metrics.schedulerRuns.inc({ subsystem: "replay", outcome: "success" });
+  },
+  onError: (error) => {
+    metrics.schedulerRuns.inc({ subsystem: "replay", outcome: "error" });
+    console.error("[replay] tick failed:", error);
+  }
+});
+console.log("ironside-worker: replay loop running");
+
 // Drives scheduled exports, OTLP forwards, webhooks, and retention — see
 // scheduler.ts for why a plain interval loop (not a second BullMQ queue)
 // is sufficient here.
@@ -165,9 +188,13 @@ console.log(`ironside-worker: metrics on :${config.metricsPort}/metrics`);
 async function shutdown(): Promise<void> {
   scheduler.stop();
   recovery.stop();
+  // Lets the replay batch in flight finish, so it does not leave its traces
+  // blocked behind a barrier until another worker takes the lease over.
+  const replaysStopped = replays.stop();
   rawRetention?.stop();
   metricsServer.close();
   await worker.close();
+  await replaysStopped;
   await queue.close();
   await closeEvaluatorLifecycleFence(pgPool);
   await closeLangfuseMergeLocks(pgPool);

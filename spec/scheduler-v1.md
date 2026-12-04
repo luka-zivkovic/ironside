@@ -4,11 +4,11 @@ Status: implemented. Owner: `apps/worker/src/scheduler.ts`, `apps/worker/src/ind
 
 ## Purpose
 
-Run the worker's periodic work (scheduled exports, OTLP forwards, webhooks, pull imports, environment-registry rebuilds, retention, ingest recovery and raw retention) inside the worker process, without an external cron or a second queue. Per-row work is claimed from Postgres, so several worker replicas can run the same loops safely.
+Run the worker's periodic work (scheduled exports, OTLP forwards, webhooks, pull imports, environment-registry rebuilds, retention, ingest recovery, raw retention and replays) inside the worker process, without an external cron or a second queue. Per-row work is claimed from Postgres, so several worker replicas can run the same loops safely.
 
 ## Loops
 
-The worker entrypoint (`apps/worker/src/index.ts`) starts six loops. `startScheduler` (`apps/worker/src/scheduler.ts`) owns the first four; ingest recovery and the raw retention sweep are started beside it.
+The worker entrypoint (`apps/worker/src/index.ts`) starts seven loops. `startScheduler` (`apps/worker/src/scheduler.ts`) owns the first four; ingest recovery, the raw retention sweep and replays are started beside it.
 
 | Loop | Interval | Work |
 |---|---|---|
@@ -17,6 +17,7 @@ The worker entrypoint (`apps/worker/src/index.ts`) starts six loops. `startSched
 | Environment registry | `SCHEDULER_TICK_INTERVAL_MS`, own timer | Claims due project rebuilds and runs one bounded chunk of each (`spec/environments-v1.md`) |
 | Retention | `RETENTION_INTERVAL_MS` (6 h) | `runRetention`, one global sweep over every project (`spec/rate-limiting-quotas-retention-v1.md`), which also purges dead letters older than 30 days (`spec/dead-letters-v1.md`) |
 | Ingest recovery | `INGEST_RECOVERY_INTERVAL_MS` (30 s) | Reconciles durable pending-ingest intents in object storage back into the Redis queue (`spec/ingest-recovery-v1.md`) |
+| Replays | `REPLAY_INTERVAL_MS` (10 s) | Claims due owner-requested replays and replays up to `REPLAY_BATCH_SIZE` raw batches of each (`spec/replay-v1.md`) |
 | Raw retention sweep | `RAW_RETENTION_SWEEP_INTERVAL_MS` (15 min) | Deletes raw event objects past their project's retention (`spec/raw-retention-intents-v1.md`). Started only when `RAW_RETENTION_EXECUTION_ENABLED` is exactly `true`, the default |
 
 - Every loop runs once at startup and then on its interval, so a fresh worker does not wait a full interval before doing anything.
@@ -86,12 +87,13 @@ A failed claim query (for example, Postgres unreachable) counts as an error for 
 | `IRONSIDE_ENCRYPTION_SECRET` | unset | Decrypts stored credentials. Without it every export, webhook and import run fails, as does every forward with an auth header |
 | `INGEST_RECOVERY_INTERVAL_MS`, `INGEST_RECOVERY_BATCH_SIZE` | `30000`, `1000` | Ingest recovery loop |
 | `RAW_RETENTION_EXECUTION_ENABLED`, `RAW_RETENTION_SWEEP_INTERVAL_MS` | `true`, `900000` | Raw retention sweep |
+| `REPLAY_INTERVAL_MS`, `REPLAY_BATCH_SIZE` | `10000`, `50` | Replay loop. Not a positive integer takes the default |
 
 ## Verified
 
 `packages/db/test/scheduling.test.ts` covers claim selection (due, not yet due, disabled), rescheduling to the row's own `poll_interval_seconds`, and two concurrent claims of one row producing one winner; the forward and webhook claims are spot-checked. `packages/shared/test/encryption.test.ts` covers the round trip, random IVs, a tampered auth tag, an unknown version prefix and a missing `IRONSIDE_ENCRYPTION_SECRET`.
 
-`apps/worker/test/scheduler.test.ts` runs `startScheduler` in its own Postgres schema and ClickHouse database, with real MinIO. It covers a claimed export running end to end and recording success; an unreachable export destination recording an error while `next_run_at` still advances; an export matching nothing recording row count 0; an undecryptable row reported without blocking a healthy row in the same tick; a LangFuse import source decrypted and dispatched to the importer; a provider mismatch rejected before any importer runs; one project's broken import source not blocking another project's import; forward and webhook rules with a loopback destination being claimed (the SSRF rejection itself is asserted in `otlp-forwarder.test.ts` and `webhook-runner.test.ts`); with private import and export destinations refused, a LangFuse source at `127.0.0.1` and an export to the local MinIO both failing with the refusal recorded; and `stop()` preventing further ticks. `apps/worker/test/scheduler-claim-failure.test.ts` runs it against an unreachable Postgres and checks that each destination subsystem reports its failed claim. The ingest recovery and raw retention loops are covered by their own specs' tests.
+`apps/worker/test/scheduler.test.ts` runs `startScheduler` in its own Postgres schema and ClickHouse database, with real MinIO. It covers a claimed export running end to end and recording success; an unreachable export destination recording an error while `next_run_at` still advances; an export matching nothing recording row count 0; an undecryptable row reported without blocking a healthy row in the same tick; a LangFuse import source decrypted and dispatched to the importer; a provider mismatch rejected before any importer runs; one project's broken import source not blocking another project's import; forward and webhook rules with a loopback destination being claimed (the SSRF rejection itself is asserted in `otlp-forwarder.test.ts` and `webhook-runner.test.ts`); with private import and export destinations refused, a LangFuse source at `127.0.0.1` and an export to the local MinIO both failing with the refusal recorded; and `stop()` preventing further ticks. `apps/worker/test/scheduler-claim-failure.test.ts` runs it against an unreachable Postgres and checks that each destination subsystem reports its failed claim. The ingest recovery, raw retention and replay loops are covered by their own specs' tests.
 
 ## History
 

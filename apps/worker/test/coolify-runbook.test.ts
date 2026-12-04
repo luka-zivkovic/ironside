@@ -250,14 +250,24 @@ describe("Managed-instance runbook in docs/coolify.md", () => {
     const scheduled = new Set([...tables].filter(([, { columns }]) => columns.has("next_run_at")).map(([name]) => name));
     expect(scheduled.size).toBeGreaterThanOrEqual(4);
 
-    // One psql run in the restored Service turns them all off.
-    const runs = [...docs.matchAll(/echo "((?:update \w+ set enabled = false; ?)+)" \|\s+docker exec -i "([a-z]+)-\$([A-Z]+)" sh -c 'psql /g)];
+    // One psql run in the restored Service turns them all off: rules by their
+    // enabled flag, and replays, which have none, by asking them to cancel,
+    // which the worker does at its first claim, before it replays a batch.
+    const runs = [...docs.matchAll(/echo "((?:update \w+ set [^;"]+; ?)+)" \|\s+docker exec -i "([a-z]+)-\$([A-Z]+)" sh -c 'psql /g)].filter(
+      (match) => match[1]?.includes("set enabled = false")
+    );
     expect(runs.length).toBe(1);
     const [run] = runs;
     expect([run?.[2], run?.[3]]).toEqual(["postgres", "NEW"]);
-    const disabled = [...(run?.[1] ?? "").matchAll(/update (\w+) set enabled = false/g)].map((match) => match[1]);
-    expect(new Set(disabled)).toEqual(scheduled);
+    const disabled = [...(run?.[1] ?? "").matchAll(/update (\w+) set enabled = false;/g)].map((match) => match[1]);
+    const cancelled = [
+      ...(run?.[1] ?? "").matchAll(
+        /update (\w+) set cancel_requested = true where status in \('queued', 'running'\);/g
+      )
+    ].map((match) => match[1]);
+    expect(new Set([...disabled, ...cancelled])).toEqual(scheduled);
     expect(disabled.filter((table = "") => !tables.get(table)?.columns.has("enabled"))).toEqual([]);
+    expect(cancelled).toEqual(["ingest_replays"]);
     const [updates = 0, start = 0] = positions(docs, [run?.[0] ?? "", 'docker start "api-$NEW" "worker-$NEW"']);
     expect(updates).toBeLessThan(start);
   });
