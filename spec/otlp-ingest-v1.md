@@ -53,7 +53,7 @@ The event `body` is the export as parsed by `otlpExportTraceServiceRequestSchema
 
   `tags` stays empty: OpenTelemetry has no common attribute for tags yet. `version` stays unset.
 - The root's resource attribute `deployment.environment.name` sets the trace environment; the deprecated `deployment.environment` is read only when the current attribute is absent. Both pass through the environment canonicalizer (`spec/environments-v1.md`), and an invalid current value leaves the environment unset instead of falling back to the legacy attribute.
-- A span is `type: "generation"` when it has a `gen_ai.operation.name` attribute or a resolved model, and `type: "span"` otherwise.
+- A span is `type: "generation"` when it has a `gen_ai.operation.name` attribute or a resolved model, and `type: "span"` otherwise. Tool and agent steps are the exception (see Agent and tool attributes): a span whose `gen_ai.operation.name` is `execute_tool` is always `type: "span"`, and one whose operation is `invoke_agent` or `create_agent` is `type: "span"` unless it has a resolved model.
 - Span `kind` and span events are validated and stored but not mapped to domain fields.
 
 Typed `gen_ai.*` mappings. The upstream conventions are still Development stability (`gen_ai.system` has already been renamed to `gen_ai.provider.name`), so the mapper reads both names where a rename happened:
@@ -73,6 +73,24 @@ Typed `gen_ai.*` mappings. The upstream conventions are still Development stabil
 
 Every span attribute, typed or not, is also copied into the observation's `metadata`: scalar values as their string form, and array, key-value list and bytes values as the JSON of the OTLP value. An unrecognized or future `gen_ai.*` attribute is therefore kept, only not typed.
 
+### Agent and tool attributes
+
+These follow `open-telemetry/semantic-conventions-genai` v0.1.0 (released 21 November 2026, every attribute still Development stability). The observation model has no field that fits any of them, and its type has no tool or agent value, so each stays in the observation's `metadata` under its own name:
+
+| Attribute | Type upstream | Where it goes |
+| --- | --- | --- |
+| `gen_ai.tool.name` | string | `metadata["gen_ai.tool.name"]`, as sent |
+| `gen_ai.tool.call.id` | string | `metadata["gen_ai.tool.call.id"]`, as sent |
+| `gen_ai.agent.name` | string | `metadata["gen_ai.agent.name"]`, as sent |
+| `gen_ai.response.id` | string | `metadata["gen_ai.response.id"]`, as sent |
+| `gen_ai.response.finish_reasons` | string array | `metadata["gen_ai.response.finish_reasons"]` as a JSON array of strings, such as `["stop","length"]` |
+
+A tool step is recognisable by its `gen_ai.operation.name`, `execute_tool`, which upstream requires on tool spans along with `gen_ai.tool.name`. Such a span is never a model call, so it is `type: "span"` even when it carries a model. An agent span (`invoke_agent` or `create_agent`) is `type: "span"` too, unless it has a resolved model: an agent span that reports its model stays a `generation`, with that model. Any other operation name, `invoke_workflow` included, keeps the rule above. Only a `stringValue` operation name is compared; any other type keeps the rule above.
+
+A wrong type is handled as for every attribute the mapper reads: it is not read, and the attribute stays in metadata in the generic form below. A number or boolean where a string belongs is stored as its string form, so `{ intValue: "5" }` becomes `"5"`. A `gen_ai.response.finish_reasons` that is not an `arrayValue` holding only `stringValue` items, such as a single `stringValue` or an array with a number in it, keeps the generic form: a string as sent, an array as the JSON of the OTLP value. An empty `arrayValue` becomes `[]`.
+
+A span with none of these attributes, and an operation other than `execute_tool`, `invoke_agent` or `create_agent`, maps exactly as before they were read.
+
 ### Message projection
 
 `gen_ai.input.messages` and `gen_ai.output.messages` set `input` and `output` when they hold the standard OpenTelemetry message arrays: every message has a string `role` and a `parts` array whose items each have a string `type`, and every output message also has a string `finish_reason`. Both encodings allowed upstream are accepted: a structured `arrayValue`/`kvlistValue`, or a JSON string for exporters without structured attributes. Integers outside JavaScript's safe range are kept as their exact decimal string.
@@ -90,7 +108,7 @@ OpenTelemetry has no standard cost attribute (the `open-telemetry/semantic-conve
 
 ## Verified
 
-`apps/api/test/otlp.test.ts` covers authentication, 415 for other content types, 400 for malformed payloads, and a JSON export stored raw, queued, and mapped the way the worker maps it. `apps/api/test/otlp-protobuf.test.ts` covers the protobuf response, identical stored events for the protobuf and JSON encodings of one export, gzip for both encodings, 400 for a body declared gzip that is not, 413 for a 64 MiB gzip bomb, 400 for a protobuf span without a start time, 415 for other content encodings, 400 for undecodable protobuf, and the real `@opentelemetry/exporter-trace-otlp-proto` exporter sending through a local HTTP server into the mapper. `packages/mappers/test/otlp.test.ts` covers root promotion, session, user and release mapping, model, usage (cache tokens included), client cost, provider and sampling-parameter mapping, environment precedence, message projection and its limits, error status, metadata passthrough, and timestamp conversion. `apps/worker/test/cost-enrichment.test.ts` sends an OTLP export through the real ingest processor. It checks the trace's session, user and release, the derived cost of cache tokens, a sent `gen_ai.usage.cost` kept as sent, and the derived cost when the sent value is negative, a string, or a custom attribute.
+`apps/api/test/otlp.test.ts` covers authentication, 415 for other content types, 400 for malformed payloads, and a JSON export stored raw, queued, and mapped the way the worker maps it. `apps/api/test/otlp-protobuf.test.ts` covers the protobuf response, identical stored events for the protobuf and JSON encodings of one export, gzip for both encodings, 400 for a body declared gzip that is not, 413 for a 64 MiB gzip bomb, 400 for a protobuf span without a start time, 415 for other content encodings, 400 for undecodable protobuf, and the real `@opentelemetry/exporter-trace-otlp-proto` exporter sending through a local HTTP server into the mapper. `packages/mappers/test/otlp.test.ts` covers root promotion, session, user and release mapping, model, usage (cache tokens included), client cost, provider and sampling-parameter mapping, environment precedence, message projection and its limits, error status, metadata passthrough, and timestamp conversion. Its "agent and tool attributes" tests map a chat span with a response id and finish reasons, an `execute_tool` span with a tool name and call id, `invoke_agent` and `create_agent` spans with and without a model, wrong-typed values, and spans without these attributes, exactly as before. `apps/worker/test/cost-enrichment.test.ts` sends an OTLP export through the real ingest processor. It checks the trace's session, user and release, the derived cost of cache tokens, a sent `gen_ai.usage.cost` kept as sent, and the derived cost when the sent value is negative, a string, or a custom attribute.
 
 ## History
 
@@ -100,3 +118,4 @@ OpenTelemetry has no standard cost attribute (the `open-telemetry/semantic-conve
 - Issue #45 made OTLP the canonical integration surface for third-party frameworks and services.
 - Through 0.3.0 the API also filled each event's idempotency key with a hash of the body, which was identical for the protobuf and JSON encodings of an export. The key is now the event id (`spec/trace-envelope-v1.md`).
 - Issue luka-zivkovic/ironside#31 mapped `gen_ai.conversation.id` or `session.id` to `sessionId`, `user.id` to `userId`, `service.version` to `release`, and the cache token attributes to their canonical usage keys. It also made `gen_ai.usage.cost` the observation's cost as sent. Before, every custom cost attribute stayed in metadata only. The change was for Overshift, which sends each agent run as an OTLP trace and knows each run's cost, even for models the price table does not list.
+- IRO-7 read the agent and tool attributes of semantic-conventions-genai v0.1.0. Tool spans, and agent spans without a model, became `type: "span"`; before, every span with `gen_ai.operation.name` was a `generation`. `gen_ai.response.finish_reasons` became a plain JSON array of strings in metadata; before, it held the JSON of the OTLP `arrayValue`.

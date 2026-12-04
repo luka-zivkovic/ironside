@@ -50,6 +50,17 @@ const SERVICE_VERSION = "service.version";
 const DEPLOYMENT_ENVIRONMENT_NAME = "deployment.environment.name";
 const DEPLOYMENT_ENVIRONMENT_LEGACY = "deployment.environment";
 
+// Agent and tool attributes, per open-telemetry/semantic-conventions-genai
+// v0.1.0. No Observation field fits gen_ai.tool.name, gen_ai.tool.call.id,
+// gen_ai.agent.name or gen_ai.response.id, so they stay in metadata under
+// their own names, through attributesToMetadata. gen_ai.response.finish_reasons
+// is a string array; it is stored as a plain JSON array of strings.
+const GEN_AI_RESPONSE_FINISH_REASONS = "gen_ai.response.finish_reasons";
+/** A tool execution is never a model call, whatever else the span carries. */
+const GEN_AI_OPERATION_EXECUTE_TOOL = "execute_tool";
+/** Agent operations are a model call only when the span names a model. */
+const GEN_AI_AGENT_OPERATIONS: ReadonlySet<string> = new Set(["invoke_agent", "create_agent"]);
+
 // Request sampling parameters — verified against the live semconv registry
 // (open-telemetry/semantic-conventions-genai, model/gen-ai/registry.yaml).
 // All still Development-stability, same caveat as the usage/model
@@ -162,13 +173,21 @@ export function mapOtlpTraceRequest(
     const input = extractGenAiMessages(attrs, GEN_AI_INPUT_MESSAGES, "input", messageProjectionBudget);
     const output = extractGenAiMessages(attrs, GEN_AI_OUTPUT_MESSAGES, "output", messageProjectionBudget);
     const modelParameters = extractModelParameters(attrs);
-    const isGeneration = attrs.some((a) => a.key === GEN_AI_OPERATION_NAME) || model !== undefined;
+    const operation = getAttributeString(attrs, GEN_AI_OPERATION_NAME);
+    const isToolOrAgentStep =
+      operation === GEN_AI_OPERATION_EXECUTE_TOOL ||
+      (operation !== undefined && GEN_AI_AGENT_OPERATIONS.has(operation) && model === undefined);
+    const isGeneration =
+      !isToolOrAgentStep && (attrs.some((a) => a.key === GEN_AI_OPERATION_NAME) || model !== undefined);
+    const finishReasons = stringArrayAttribute(attrs, GEN_AI_RESPONSE_FINISH_REASONS);
 
     // Normalize under the current attribute name so callers can always look
     // up "gen_ai.provider.name" regardless of which spec revision the
     // client's instrumentation emits; the raw legacy key (if present) is
     // still preserved as-is via attributesToMetadata below.
     if (provider) metadata["gen_ai.provider.name"] = provider;
+    // Any other shape keeps attributesToMetadata's generic form.
+    if (finishReasons) metadata[GEN_AI_RESPONSE_FINISH_REASONS] = JSON.stringify(finishReasons);
 
     const observation: Observation = {
       id: span.spanId,
@@ -398,6 +417,23 @@ function extractModelParameters(
     (key) => [key.replace("gen_ai.request.", ""), getAttributeNumber(attrs, key)] as const
   ).filter((entry): entry is [string, number] => entry[1] !== undefined);
   return entries.length > 0 ? Object.fromEntries(entries) : undefined;
+}
+
+/** An attribute whose value is an arrayValue holding only stringValues, or undefined. */
+function stringArrayAttribute(
+  attributes: { key: string; value?: unknown }[],
+  key: string
+): string[] | undefined {
+  const value = attributes.find((attribute) => attribute.key === key)?.value;
+  if (!isRecord(value) || !isRecord(value.arrayValue)) return undefined;
+  const values = value.arrayValue.values ?? [];
+  if (!Array.isArray(values)) return undefined;
+  const strings: string[] = [];
+  for (const item of values) {
+    if (!isRecord(item) || typeof item.stringValue !== "string") return undefined;
+    strings.push(item.stringValue);
+  }
+  return strings;
 }
 
 function attributesToMetadata(
