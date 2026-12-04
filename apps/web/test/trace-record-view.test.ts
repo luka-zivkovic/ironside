@@ -4,7 +4,6 @@ import { MemoryRouter } from "react-router-dom";
 import type { ObservationNode, Project, TraceDetailResponse, TraceScore } from "@ironside/shared/browser";
 import { describe, expect, it } from "vitest";
 import { ActiveProjectProvider } from "../src/lib/projects.js";
-import { scoresForObservation } from "../src/lib/trace-scores.js";
 import { ObservationDetail, TraceRecordView } from "../src/screens/trace.js";
 
 function observation(id: string, children: ObservationNode[] = []): ObservationNode {
@@ -179,10 +178,24 @@ describe("trace scores", () => {
     expect(html.indexOf("helpfulness")).toBeLessThan(html.indexOf("imported-quality"));
   });
 
+  it("renders caller-set providers and labelled numbers as text", () => {
+    const html = render(null, {
+      ...trace(),
+      scores: [
+        score({ id: "score_proto", name: "forged", source: "eval", origin: "evaluator", evaluatorProvider: "__proto__" }),
+        score({ id: "score_ctor", name: "forged-import", importSource: "constructor", origin: "import" }),
+        score({ id: "score_feedback", name: "feedback", value: 0.8, stringValue: "thumbs_up" })
+      ]
+    });
+
+    expect(html).toContain("Evaluator · __proto__");
+    expect(html).toContain("Import · constructor");
+    expect(html).toContain("0.8 (thumbs_up)");
+  });
+
   it("shows only the selected observation's scores in its detail", () => {
-    const child = observation("child");
     const html = renderToStaticMarkup(
-      createElement(ObservationDetail, { node: child, scores: scoresForObservation(scores, child.id) })
+      createElement(ObservationDetail, { node: observation("child"), traceScores: scores })
     );
 
     expect(html).toContain('aria-label="Scores"');
@@ -195,7 +208,7 @@ describe("trace scores", () => {
 
   it("shows no score list for an observation without scores", () => {
     const html = renderToStaticMarkup(
-      createElement(ObservationDetail, { node: observation("parent"), scores: scoresForObservation(scores, "parent") })
+      createElement(ObservationDetail, { node: observation("parent"), traceScores: scores })
     );
     expect(html).not.toContain('aria-label="Scores"');
   });

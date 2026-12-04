@@ -290,7 +290,7 @@ export function TraceRecordView({
           </CardHeader>
           <CardContent className="trace-record-pane-body flex min-w-0 flex-col gap-3">
             {selected ? (
-              <ObservationDetail node={selected} scores={scoresForObservation(trace.scores, selected.id)} />
+              <ObservationDetail node={selected} traceScores={trace.scores} />
             ) : (
               <TraceDetail trace={trace} />
             )}
@@ -429,7 +429,9 @@ function TypeBadge({ type }: { type: ObservationNode["type"] }) {
   );
 }
 
-export function ObservationDetail({ node, scores }: { node: ObservationNode; scores: TraceScore[] }) {
+/** An observation's fields and its own scores, picked from all of the trace's `traceScores`. */
+export function ObservationDetail({ node, traceScores }: { node: ObservationNode; traceScores: TraceScore[] }) {
+  const scores = scoresForObservation(traceScores, node.id);
   return (
     <>
       <DetailRow label="ID" value={node.id} mono />
