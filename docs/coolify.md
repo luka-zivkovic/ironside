@@ -383,8 +383,12 @@ domain, Service uuid, version, and the value of `SERVICE_HEX_64_ENCRYPTION`,
 which is the instance's `IRONSIDE_ENCRYPTION_SECRET`. Postgres holds
 destination and import-source credentials encrypted with it. A restore
 without the same secret leaves them unreadable, and each must be entered
-again. The provider account, the bucket and the keys are in the operator's
-recovery record, not in this repository.
+again. After a [break-in recovery](#recover-from-a-break-in), also record
+that the domain has CAA records naming the proxy's ACME account, and who
+holds the domain's DNS: a restore onto another server has to change them
+([Restore an instance](#restore-an-instance), step 1). The provider
+account, the bucket and the keys are in the operator's recovery record, not
+in this repository.
 
 ### Set up each server
 
@@ -575,8 +579,19 @@ echo "restored $COPY into $UUID; api and worker are stopped"
    domain only the operator uses. To recover a lost instance instead, first
    comment out its lines in root's crontab, then delete its old Service in
    Coolify, use its slug and domain, set `SERVICE_HEX_64_ENCRYPTION` in the
-   new Service to the value in the recovery record and redeploy it. Below,
-   `NEW` is the new Service's uuid: `NEW=<uuid>`.
+   new Service to the value in the recovery record and redeploy it. If it
+   runs on another server now, point the domain at it. If the recovery
+   record notes CAA records for the domain, from a
+   [break-in recovery](#recover-from-a-break-in), they let only the old
+   server's proxy account order a certificate for it, and refuse the new
+   proxy's order. The new proxy registers its account, if it has none, when
+   it first tries. Then read the account's URL with
+   `jq -r '.[].Account.Registration.uri' /data/coolify/proxy/acme.json` on
+   the new server, and replace the old one in the first CAA record with it,
+   or ask whoever holds the domain's DNS to. Once
+   `dig +short CAA <domain> @1.1.1.1` returns the new record and the old
+   record's TTL has passed, restart the proxy in Coolify, and update the
+   recovery record. Below, `NEW` is the new Service's uuid: `NEW=<uuid>`.
 2. With the provider account, make a restore key that can list and read
    objects and their versions under `daily/<slug>/`, `weekly/<slug>/`,
    `pre-update/<slug>/` and `raw/<slug>/` of the instance whose copy you
@@ -625,7 +640,9 @@ echo "restored $COPY into $UUID; api and worker are stopped"
 7. Start them again with `docker start "api-$NEW" "worker-$NEW"` and wait
    until Coolify shows every container healthy. After recovering a lost
    instance, put its crontab lines back with the new uuid, on the server it
-   now runs on.
+   now runs on, and check that `curl -sS -o /dev/null https://<domain>/`
+   prints nothing. It fails while the proxy serves its default certificate,
+   as when CAA records refused its order (step 1).
 8. For a proof, compare the restored instance with the source. Set `SRC` to
    the source's uuid, and send no traces to it between the backup and this
    count:
@@ -740,38 +757,144 @@ time the provider stores with each file does.
    record's TTL has passed since you changed it:
    - The domain's TLS certificates. The old server's proxy held their keys,
      and while the domain pointed at it the attacker could have more
-     issued. Search the domain on `crt.sh` and revoke every unexpired
-     certificate issued before you pointed the domain at the new server,
-     from your own machine with `certbot`. The new server's proxy has its
-     own ACME account and issues a certificate with a new key: never copy
-     the old server's `/data/coolify/proxy/` to it.
+     issued, with the old proxy's ACME account or with one of their own.
+     A CA reuses an account's validation of the domain without checking the
+     server again, Let's Encrypt for up to 30 days, so either account could
+     still order certificates, with new keys, after the domain moved. Stop
+     both accounts, then revoke every certificate the new server's proxy did
+     not order, from your own machine with `certbot`. The new server's proxy
+     has its own ACME account and issues a certificate with a new key: never
+     copy the old server's `/data/coolify/proxy/` to it.
 
-     First revoke the certificate the old proxy last held, signed with its
+     Coolify's Traefik proxy keeps its ACME account's key and URL, and each
+     certificate with its key, in `/data/coolify/proxy/acme.json`. Copy that
+     file from the snapshot of step 1 to your machine. First deactivate the
+     old proxy's account (RFC 8555, section 7.3.6), so that nothing can be
+     ordered with it again: save this script as `deactivate-account.mjs`,
+     run `node deactivate-account.mjs acme.json`, and check that it prints
+     `deactivated` after the account's URL, and that the URL starts with
+     `https://acme-v02.api.letsencrypt.org/acme/acct/`: the attacker could
+     have changed it in `acme.json`. The old proxy had one account for all
+     its instances, so do this once per old server; a refusal that says the
+     account is already deactivated is expected for its other instances. If
+     the request goes elsewhere or is refused for another reason, go on: the
+     CAA records below stop that account too.
+
+     ```js
+     // node deactivate-account.mjs <acme.json>: deactivates each ACME account in a Traefik acme.json.
+     import { createPrivateKey, sign } from "node:crypto";
+     import { readFileSync } from "node:fs";
+
+     const base64url = (data) => Buffer.from(data).toString("base64url");
+     for (const { Account } of Object.values(JSON.parse(readFileSync(process.argv[2], "utf8")))) {
+       if (!Account) continue;
+       const url = Account.Registration.uri;
+       // Traefik stores the account key as base64 PKCS#1 DER, an RSA key.
+       const key = createPrivateKey({ key: Buffer.from(Account.PrivateKey, "base64"), format: "der", type: "pkcs1" });
+       // Let's Encrypt serves its directory at /directory on the account URL's host.
+       const directory = await (await fetch(new URL("/directory", url))).json();
+       const nonce = (await fetch(directory.newNonce, { method: "HEAD" })).headers.get("replay-nonce");
+       const header = base64url(JSON.stringify({ alg: "RS256", kid: url, nonce, url }));
+       const payload = base64url(JSON.stringify({ status: "deactivated" }));
+       const signature = base64url(sign("sha256", Buffer.from(`${header}.${payload}`), key));
+       const response = await fetch(url, {
+         method: "POST",
+         headers: { "content-type": "application/jose+json" },
+         body: JSON.stringify({ protected: header, payload, signature })
+       });
+       const body = await response.json();
+       if (body.status === "deactivated") {
+         console.log(url, "deactivated");
+       } else {
+         console.error(url, response.status, JSON.stringify(body));
+         process.exitCode = 1;
+       }
+     }
+     ```
+
+     Then revoke the certificate the old proxy last held, signed with its
      own key, so that Let's Encrypt records `keyCompromise` and refuses the
-     key from then on. Coolify's Traefik proxy keeps both in
-     `/data/coolify/proxy/acme.json`. Copy that file from the snapshot of
-     step 1 to your machine, run these commands, and then delete `acme.json`,
-     `old.pem` and `old.key`:
+     key from then on. Run these commands, note the serial `openssl` prints,
+     and then delete `acme.json`, `old.pem` and `old.key`:
 
      ```sh
      jq -r '.[].Certificates[]? | select(.domain.main == "<domain>") | .certificate' acme.json | base64 -d | openssl x509 > old.pem
      jq -r '.[].Certificates[]? | select(.domain.main == "<domain>") | .key' acme.json | base64 -d > old.key
+     openssl x509 -noout -serial -in old.pem
      certbot revoke --cert-path old.pem --key-path old.key --reason keyCompromise
      ```
 
-     Then revoke every other one, whose key you do not hold, by proving
-     control of the domain. `openssl x509 -noout -serial -in old.pem` prints
-     the serial of the one already revoked. Run
-     `certbot certonly --manual --preferred-challenges dns -d <domain>`,
-     delete the certificate that issues, then run
+     Next let only the new proxy's account and yours order certificates for
+     the domain, with CAA records (RFC 8657). The new proxy registers its
+     account when it first orders a certificate, once the domain points at
+     it. Read that account's URL on the new server, and your own with
+     `certbot show_account` (run `certbot register` first if you have none):
+
+     ```sh
+     ssh root@<new server> cat /data/coolify/proxy/acme.json | jq -r '.[].Account.Registration.uri'
+     certbot show_account
+     ```
+
+     Publish these three records for the domain, replacing any CAA records it
+     has. If the customer holds the domain's DNS, ask them to. Check them
+     with `dig +short CAA <domain> @1.1.1.1`, `@8.8.8.8` and `@9.9.9.9`.
+
+     ```
+     <domain>. CAA 0 issue "letsencrypt.org; accounturi=<the new proxy's account URL>"
+     <domain>. CAA 0 issue "letsencrypt.org; accounturi=<your account URL>"
+     <domain>. CAA 0 issuewild ";"
+     ```
+
+     If `https://<domain>` still serves Traefik's default certificate, as
+     when CAA records from an earlier move refused the new proxy's order,
+     restart the new server's proxy in Coolify once the records resolve.
+     Then note the serial of the new proxy's certificate:
+
+     ```sh
+     ssh root@<new server> cat /data/coolify/proxy/acme.json | jq -r '.[].Certificates[]? | select(.domain.main == "<domain>") | .certificate' | base64 -d | openssl x509 -noout -serial
+     ```
+
+     A CA must check the records before it issues, so no other account and
+     no other CA can order a certificate for the domain, and nobody a
+     wildcard. Keep them, and note them in the instance's
+     [recovery record](#where-the-copies-go), with who holds the domain's
+     DNS. When the domain later moves to another server, or the proxy's
+     `acme.json` is lost, the new proxy's first order is refused until its
+     account's URL replaces the old one in the first record, as above
+     ([Restore an instance](#restore-an-instance), step 1). A CA may still
+     issue on a validation up to 8 hours old without checking CAA again, and
+     a resolver keeps the CAA answer it cached until that answer's TTL ends:
+     the TTL of the records you replaced or, if there were none, the
+     negative-caching time, the last field of the zone's SOA record. Wait
+     until 8 hours have passed since you cut the old server off in step 1,
+     and that TTL since you published the records.
+
+     Then revoke every other unexpired certificate, whenever it was issued,
+     by proving control of the domain. This lists them, with the download
+     link and issuer of each; `crt.sh` prints serials in lower case and
+     `openssl` in capitals. Skip the new proxy's serial and the one already
+     revoked.
+
+     ```sh
+     curl -fsS 'https://crt.sh/?q=<domain>&exclude=expired&deduplicate=Y&output=json' |
+       jq -r '.[] | "\(.serial_number) https://crt.sh/?d=\(.id) \(.issuer_name)"'
+     ```
+
+     Run `certbot certonly --manual --preferred-challenges dns -d <domain>`,
+     then run
      `certbot revoke --cert-path <certificate from crt.sh> --reason cessationOfOperation`
-     for each. Let's Encrypt records a certificate your account did not
-     order as `cessationOfOperation`, whatever reason you ask for, and
-     blocks no key. Chrome, which does not pass every revocation reason on
-     to its users, may go on trusting such a certificate until it expires.
-     For a certificate from another CA, which `crt.sh` names as its issuer,
-     add `--server <that CA's ACME directory URL>` to both commands, or use
-     that CA's own revocation process.
+     for each one listed. Last, revoke and delete the certificate your own
+     run issued, with
+     `certbot revoke --cert-name <domain> --reason superseded --delete-after-revoke`.
+     Let's Encrypt records a certificate your account did not order as
+     `cessationOfOperation`, whatever reason you ask for, and blocks no key.
+     Chrome, which does not pass every revocation reason on to its users,
+     may go on trusting such a certificate until it expires. For a
+     certificate from another CA, which `crt.sh` names as its issuer, use
+     that CA's own revocation process: the CAA records may stop you proving
+     control of the domain there. `crt.sh` can list a certificate hours
+     after it was issued, so list them again just before you run
+     `owner-recovery.js` below, and revoke any new one as above.
    - The owner password, locked in step 4. Run
      `docker exec "api-$NEW" node apps/api/dist/src/scripts/owner-recovery.js`
      and send the customer the code and the `/recover` link it prints. The
@@ -787,6 +910,15 @@ time the provider stores with each file does.
      provider and revoke the old ones, then delete and recreate each export,
      forward, webhook and import source with the new ones. A recreated webhook
      gets a new signing secret.
+7. 31 days after you cut the old server off in step 1, when every
+   validation of the domain from before has expired at Let's Encrypt, list
+   the domain's unexpired certificates on `crt.sh` again, as in step 6.
+   Revoke as there each one you did not revoke then, except the new
+   proxy's: the serial you noted, and the one its `acme.json` holds now if
+   it has renewed since. Any you revoke now may have impersonated the domain
+   while step 6 sent the customer their code and credentials: find out how
+   it was issued, and replace the owner password and machine credentials
+   again as step 6 does.
 
 ## Local validation
 
