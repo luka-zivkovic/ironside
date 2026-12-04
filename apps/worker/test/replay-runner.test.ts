@@ -143,6 +143,17 @@ function runnerDeps(overrides: Partial<ReplayRunnerDeps> = {}): ReplayRunnerDeps
   };
 }
 
+/** Traces a replay's barrier settlements published. */
+async function settledTraceIds(projectId: string, replayId: string): Promise<string[]> {
+  const result = await pool.query<{ trace_id: string }>(
+    `select distinct trace_id from evaluator_trace_feed_activities
+      where project_id = $1 and activity_id like $2
+      order by trace_id`,
+    [projectId, `replay:${replayId}:settle:%`]
+  );
+  return result.rows.map((row) => row.trace_id);
+}
+
 function traceIdOf(batch: IngestBatch): string {
   return (batch.events[0]!.body as { id: string }).id;
 }
@@ -191,11 +202,19 @@ describe("replay runner", () => {
     const projectId = await createProject();
     const otherProjectId = await createProject();
     const now = Date.now();
+    // The range starts at noon two days ago and ends 30 seconds ago. `early`
+    // and `late` sit on its first and last days but outside it, so only the
+    // per-batch receivedAt check keeps them out.
+    const firstDay = Math.floor((now - 2 * DAY_MS) / DAY_MS) * DAY_MS;
+    const receivedFrom = firstDay + 12 * 60 * 60 * 1000;
+    const receivedTo = now - 30_000;
+    const early = traceBatch(projectId, `trace_${ulid()}`, new Date(firstDay + 60 * 60 * 1000), "early");
     const yesterday = traceBatch(projectId, `trace_${ulid()}`, new Date(now - DAY_MS), "yesterday");
     const today = traceBatch(projectId, `trace_${ulid()}`, new Date(now - 60_000), "today");
+    const late = traceBatch(projectId, `trace_${ulid()}`, new Date(now - 10_000), "late");
     const outside = traceBatch(projectId, `trace_${ulid()}`, new Date(now - 3 * DAY_MS), "outside");
     const foreign = traceBatch(otherProjectId, `trace_${ulid()}`, new Date(now - 120_000), "foreign");
-    for (const batch of [yesterday, today, outside, foreign]) {
+    for (const batch of [early, yesterday, today, late, outside, foreign]) {
       await ingestLive(batch);
       await storeOldProjection(batch, "old");
     }
@@ -209,12 +228,17 @@ describe("replay runner", () => {
     const range = await createIngestReplay(pool, {
       id: `replay_${ulid()}`,
       projectId,
-      receivedFrom: new Date(now - 2 * DAY_MS).toISOString(),
-      receivedTo: new Date(now).toISOString()
+      receivedFrom: new Date(receivedFrom).toISOString(),
+      receivedTo: new Date(receivedTo).toISOString()
     });
     await runReplayTick(runnerDeps({ materializeBatch: recording }));
     expect(seen).toEqual([yesterday.batchId, today.batchId]);
-    expect((await getIngestReplay(pool, projectId, range.id))?.batchesReplayed).toBe(2);
+    expect(await getIngestReplay(pool, projectId, range.id)).toMatchObject({
+      status: "succeeded",
+      batchesReplayed: 2,
+      batchesSkipped: { missing: 0, pending: 0, expired: 0, invalid: 0 },
+      lastBatchId: today.batchId
+    });
 
     // Asking for the other project's batch id finds nothing under this
     // project's prefix.
@@ -230,6 +254,8 @@ describe("replay runner", () => {
     expect(await traceName(projectId, traceIdOf(yesterday))).toBe("yesterday");
     expect(await traceName(projectId, traceIdOf(today))).toBe("today");
     expect(await traceName(projectId, traceIdOf(outside))).toBe("old");
+    expect(await traceName(projectId, traceIdOf(early))).toBe("old");
+    expect(await traceName(projectId, traceIdOf(late))).toBe("old");
     expect(await traceName(otherProjectId, traceIdOf(foreign))).toBe("old");
   });
 
@@ -353,8 +379,39 @@ describe("replay runner", () => {
     });
     expect(await listIngestReplayBarrier(pool, replay.id)).toEqual([]);
     expect(await listPendingEvaluatorImportTraceIds(pool, projectId, [traceId])).toEqual(new Set());
-    expect(
-      await listEvaluatorPublishedTraceIdsForActivity(pool, { projectId, activityId: `replay:${replay.id}:end` })
-    ).toEqual([traceId]);
+    expect(await settledTraceIds(projectId, replay.id)).toEqual([traceId]);
+  });
+
+  it("settles the barrier of an interrupted batch that is skipped when tried again", async () => {
+    const projectId = await createProject();
+    const traceId = `trace_${ulid()}`;
+    const batch = traceBatch(projectId, traceId, new Date(Date.now() - 60_000), "interrupted");
+    await ingestLive(batch);
+    const interrupted = async (message: QueueMessage, options: MaterializeOptions) => {
+      await holdIngestReplayBarrier(pool, {
+        projectId: message.projectId,
+        replayId: options.replay!.replayId,
+        traceIds: [traceId],
+        sourceActivityAt: batch.receivedAt
+      });
+      throw new Error("worker stopped");
+    };
+    const replay = await createIngestReplay(pool, { id: `replay_${ulid()}`, projectId, batchIds: [batch.batchId] });
+    await runReplayTick(runnerDeps({ materializeBatch: interrupted }));
+    expect(await listIngestReplayBarrier(pool, replay.id)).toHaveLength(1);
+
+    // On the retry the batch is pending again, so it is skipped, not rewritten.
+    await storage.putJson(pendingIngestObjectKey(batch.batchId), messageFor(batch));
+    const result = await runReplayTick(runnerDeps());
+    await storage.delete(pendingIngestObjectKey(batch.batchId));
+
+    expect(result.finished).toEqual([{ id: replay.id, status: "succeeded" }]);
+    expect(await getIngestReplay(pool, projectId, replay.id)).toMatchObject({
+      batchesReplayed: 0,
+      batchesSkipped: { missing: 0, pending: 1, expired: 0, invalid: 0 }
+    });
+    expect(await listIngestReplayBarrier(pool, replay.id)).toEqual([]);
+    expect(await listPendingEvaluatorImportTraceIds(pool, projectId, [traceId])).toEqual(new Set());
+    expect(await settledTraceIds(projectId, replay.id)).toEqual([traceId]);
   });
 });

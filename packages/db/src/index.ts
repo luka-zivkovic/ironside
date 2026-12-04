@@ -53,6 +53,7 @@ export {
   cancelIngestReplay,
   claimDueIngestReplay,
   checkpointIngestReplay,
+  renewIngestReplayLease,
   releaseIngestReplay,
   finishIngestReplay,
   holdIngestReplayBarrier,

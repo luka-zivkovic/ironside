@@ -7,6 +7,7 @@ import {
   publishEvaluatorTraceActivities,
   releaseIngestReplay,
   releaseIngestReplayBarrier,
+  renewIngestReplayLease,
   withEvaluatorDataWriteFence,
   type ClaimedIngestReplay,
   type IngestReplayProgress
@@ -103,18 +104,26 @@ async function runClaimedReplay(
     status: "succeeded" | "failed" | "cancelled",
     extra: { error?: string | null; limitReached?: boolean } = {}
   ): Promise<void> => {
-    if (status !== "succeeded") await settleReplayBarrier(deps.pool, replay.id);
+    // Only the lease holder may publish and clear the barrier: a worker that
+    // took the replay over may be writing behind it.
+    if (!(await renewIngestReplayLease(deps.pool, { id: replay.id, leaseToken: replay.leaseToken, leaseMs }))) return;
+    await settleReplayBarrier(deps.pool, replay.id);
     if (await finishIngestReplay(deps.pool, { id: replay.id, leaseToken: replay.leaseToken, status, ...extra })) {
       result.finished.push({ id: replay.id, status });
       console.log(`[replay] replay=${replay.id} project=${replay.projectId} ${status}`);
     }
   };
 
+  // A batch interrupted on an earlier claim can have left its barrier up. It
+  // is tried again below, but may now be skipped (past retention, or pending
+  // again), so publish what it already wrote before going on.
+  await settleReplayBarrier(deps.pool, replay.id);
   if (replay.cancelRequested) return finish("cancelled");
   if (replay.failedAttempts >= REPLAY_MAX_ATTEMPTS) return finish("failed", { error: replay.error });
 
   const project = await getProject(deps.pool, replay.projectId);
   if (!project) return finish("failed", { error: "project not found" });
+  const pace = replayPace(deps.batchSize, deps.intervalMs, project.rateLimitPerMinute);
   const now = (deps.now ?? (() => new Date()))();
   const retentionCutoff = new Date(now.getTime() - (project.retentionDays ?? deps.defaultRetentionDays) * DAY_MS);
 
@@ -130,8 +139,8 @@ async function runClaimedReplay(
 
   let processed = 0;
   for await (const candidate of candidates(deps.storage, replay, retentionCutoff)) {
-    if (processed >= deps.batchSize) {
-      await releaseIngestReplay(deps.pool, { id: replay.id, leaseToken: replay.leaseToken, nextRunInMs: deps.intervalMs });
+    if (processed >= pace.batchesPerClaim) {
+      await releaseIngestReplay(deps.pool, { id: replay.id, leaseToken: replay.leaseToken, nextRunInMs: pace.nextRunInMs });
       return;
     }
     if (examined() >= MAX_REPLAY_BATCHES) return finish("succeeded", { limitReached: true });
@@ -148,7 +157,7 @@ async function runClaimedReplay(
       await releaseIngestReplay(deps.pool, {
         id: replay.id,
         leaseToken: replay.leaseToken,
-        nextRunInMs: deps.intervalMs,
+        nextRunInMs: pace.nextRunInMs,
         failedAttempts,
         error: message
       });
@@ -179,6 +188,24 @@ async function runClaimedReplay(
     replay.failedAttempts = 0;
   }
   return finish("succeeded");
+}
+
+/**
+ * Batches per claim, and the wait before the next claim. A project with a
+ * rateLimitPerMinute override replays no faster than that many batches a
+ * minute; otherwise the worker settings alone set the pace.
+ */
+export function replayPace(
+  batchSize: number,
+  intervalMs: number,
+  rateLimitPerMinute: number | null
+): { batchesPerClaim: number; nextRunInMs: number } {
+  if (rateLimitPerMinute === null) return { batchesPerClaim: batchSize, nextRunInMs: intervalMs };
+  const batchesPerClaim = Math.max(1, Math.min(batchSize, Math.floor((rateLimitPerMinute * intervalMs) / 60_000)));
+  return {
+    batchesPerClaim,
+    nextRunInMs: Math.max(intervalMs, Math.ceil((batchesPerClaim * 60_000) / rateLimitPerMinute))
+  };
 }
 
 async function replayBatch(
@@ -288,7 +315,8 @@ export async function settleReplayBarrier(pool: Pool, replayId: string): Promise
         projectId: group.projectId,
         traceIds: group.traceIds,
         sourceActivityAt: group.sourceActivityAt,
-        activityId: `replay:${replayId}:end`
+        // A fresh id per settlement, so each one mints a new version.
+        activityId: `replay:${replayId}:settle:${ulid()}`
       })
     );
     await releaseIngestReplayBarrier(pool, { projectId: group.projectId, replayId, traceIds: group.traceIds });

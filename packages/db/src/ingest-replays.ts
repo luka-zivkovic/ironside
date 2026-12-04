@@ -234,6 +234,20 @@ export async function checkpointIngestReplay(
   return result.rows[0] ? { cancelRequested: result.rows[0].cancel_requested } : null;
 }
 
+/** Renews the caller's lease; false when another worker holds the replay now. */
+export async function renewIngestReplayLease(
+  pool: Pool,
+  input: { id: string; leaseToken: string; leaseMs: number }
+): Promise<boolean> {
+  const result = await pool.query(
+    `update ingest_replays
+        set lease_expires_at = now() + ($3 * interval '1 millisecond')
+      where id = $1 and lease_token = $2 and status = 'running'`,
+    [input.id, input.leaseToken, input.leaseMs]
+  );
+  return result.rowCount === 1;
+}
+
 /**
  * Ends a tick without finishing the replay: frees the lease and makes the
  * replay due again after `nextRunInMs`, which caps its processing rate

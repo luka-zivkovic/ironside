@@ -144,10 +144,17 @@ its first ClickHouse write, and deletes them after publication and the
 applied raw-event references. `listPendingEvaluatorImportTraceIds` returns
 these traces with the pending pull imports, so the evaluator routes, exports,
 forwards and webhooks treat them as pending (`409`, or a blocked feed page)
-for that window. When a replay ends `failed` or `cancelled` with barrier rows
-left by an interrupted batch, the worker publishes those traces under
-`replay:<replayId>:end` before it deletes the rows, so the content already
-written gets a version and nothing stays blocked.
+for that window.
+
+A batch that throws or whose worker dies leaves its barrier rows up. The
+worker settles them each time it claims the replay, and again when the
+replay ends with any status: it publishes those traces under
+`replay:<replayId>:settle:<ulid>`, a fresh id each time so each settlement is
+a new version, then deletes the rows. The content the batch already wrote
+therefore gets a version even when the retried batch is then skipped (for
+example, it has passed the retention cutoff), and no trace stays blocked.
+Only the lease holder settles: a worker renews its lease first and stops if
+it lost it.
 
 ## Retention
 
@@ -165,16 +172,24 @@ written gets a version and nothing stays blocked.
 
 ## Limits
 
-There is no volume quota to apply, so a replay is bounded by:
+The project's quotas are its retention window (above) and its
+`rateLimitPerMinute` override (`spec/rate-limiting-quotas-retention-v1.md`);
+there is no volume quota. A replay is bounded by:
 
 - one `queued` or `running` replay per project, enforced by a partial unique
   index;
 - 1,000 ids per list, a 366-day range, and 10,000 examined batches per replay;
-- a processing rate: each worker tick processes at most `REPLAY_BATCH_SIZE`
-  batches (default 50) of a replay, and the replay is not claimed again for
-  `REPLAY_INTERVAL_MS` (default 10,000). With the defaults a project replays
-  at most 300 batches a minute, the default ingest rate limit, however many
-  workers run.
+- a processing rate (`replayPace`). Each claim processes at most
+  `REPLAY_BATCH_SIZE` batches (default 50), and the replay is not claimed
+  again for `REPLAY_INTERVAL_MS` (default 10,000), so with the defaults a
+  project replays at most 300 batches a minute however many workers run. A
+  project with a `rateLimitPerMinute` override replays no faster than that
+  many batches a minute: a claim takes `floor(rateLimitPerMinute ×
+  REPLAY_INTERVAL_MS / 60,000)` batches (at least 1, at most
+  `REPLAY_BATCH_SIZE`) and the next claim waits until that many batches fit
+  in the limit. A project without an override is paced by the worker
+  settings alone, because `DEFAULT_RATE_LIMIT_PER_MINUTE` is an API setting
+  the worker does not read.
 
 Replays do not go through the ingest queue, so live batches never wait behind
 them, and they do not count against the project's HTTP rate limit.
@@ -184,13 +199,14 @@ them, and they do not count against the project's HTTP rate limit.
 Each worker runs a replay loop every `REPLAY_INTERVAL_MS`. A tick claims due
 replays one at a time (`claimDueIngestReplay`: `queued` or `running`,
 `next_run_at` reached, lease free or expired; `for update skip locked`), takes
-a five-minute lease with a fresh token, and processes up to
-`REPLAY_BATCH_SIZE` batches. After each batch it saves the cursor (the last
+a five-minute lease with a fresh token, settles any barrier left from an
+earlier claim, and processes up to the paced number of batches. After each batch it saves the cursor (the last
 raw key for a range, the last batch id for a list) and the counters, and
 renews the lease, all fenced by the lease token. A worker that lost its lease
 stops without writing. A crashed worker's replay is taken over when the lease
 expires and resumes after the saved cursor; the interrupted batch is replayed
-again, which is idempotent.
+again, which is idempotent. A batch that outlives the lease can overlap with
+the worker that took over; both write the same rows.
 
 A batch that throws ends the tick and is tried again on the next one. After 5
 failed attempts at the same batch the replay ends `failed`, with
@@ -208,7 +224,9 @@ that project's trace unchanged; `pending`, `expired`, `missing` and `invalid`
 skips; a replay resuming after its cursor and stopping when cancelled; a
 leased replay left to its holder until the lease expires; and five failed
 attempts ending the replay `failed`, with the barrier blocking evaluator reads
-until it is published under `replay:<replayId>:end`.
+until it is settled; a barrier left by a batch that is skipped on retry
+being settled while the replay still succeeds; and the pace a
+`rateLimitPerMinute` override sets (`replay-config.test.ts`).
 `apps/api/test/replays.test.ts` covers create, list, get and cancel, `401`
 without a session, `409` for a second active replay and for cancelling a
 finished one, `404` for another project's replay id and for another
