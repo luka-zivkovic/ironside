@@ -1,5 +1,10 @@
 import { execFile } from "node:child_process";
-import { readdir, readFile } from "node:fs/promises";
+import { generateKeyPairSync, verify } from "node:crypto";
+import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { promisify } from "node:util";
 import { rawObjectKey } from "@ironside/shared";
 import { describe, expect, it } from "vitest";
@@ -534,9 +539,13 @@ describe("Managed-instance runbook in docs/coolify.md", () => {
     // Let's Encrypt records keyCompromise, and blocks the key, only for a
     // revocation signed with the certificate's own key. It records any other
     // by an account that did not order the certificate as cessationOfOperation.
+    // The one certificate the operator's own account ordered, to prove control
+    // of the domain, is revoked and deleted by that account.
     const revocations = [...replace.matchAll(/certbot revoke [^`]*/g)].map((match) => match[0].trim());
-    expect(revocations.length).toBe(2);
-    for (const command of revocations) {
+    expect(revocations.length).toBe(3);
+    const own = revocations.filter((command) => command.includes(" --cert-name "));
+    expect(own).toEqual(["certbot revoke --cert-name <domain> --reason superseded --delete-after-revoke"]);
+    for (const command of revocations.filter((command) => !own.includes(command))) {
       expect(command).toMatch(command.includes(" --key-path ") ? / --reason keyCompromise$/ : / --reason cessationOfOperation$/);
     }
     // The key comes from the old proxy's store, in the snapshot, never the new server.
@@ -558,13 +567,127 @@ describe("Managed-instance runbook in docs/coolify.md", () => {
       "Send the customer nothing below until the domain resolves only to the new server",
       "- The domain's TLS certificates.",
       revocations.find((command) => command.includes(" --key-path ")) ?? "",
-      revocations.find((command) => !command.includes(" --key-path ")) ?? "",
+      revocations.find((command) => command.includes(" --reason cessationOfOperation")) ?? "",
+      own[0] ?? "",
       "- The owner password, locked in step 4.",
       'docker exec "api-$NEW" node apps/api/dist/src/scripts/owner-recovery.js',
       "- Machine credentials, revoked in step 4. Once the customer has claimed recovery,",
       "- Export, forward, webhook and import-source credentials."
     ]);
     expect(order).toEqual(ascending(order));
+  });
+
+  it("stops every other ACME account from ordering certificates before revoking, and checks crt.sh again after the reuse window", async () => {
+    const [docs, spec] = await Promise.all([read("docs/coolify.md"), read("spec/self-host-release-v1.md")]);
+    const recovery = section(docs, "Recover from a break-in", 3);
+    const replace = step(recovery, 6);
+
+    // CAA lets Let's Encrypt issue only to the new proxy's account and the
+    // operator's, which proves control of the domain to revoke, and nobody a wildcard.
+    const records = [...recovery.matchAll(/^\s*<domain>\. CAA .*$/gm)].map((match) => match[0].trim());
+    expect(records).toEqual([
+      '<domain>. CAA 0 issue "letsencrypt.org; accounturi=<the new proxy\'s account URL>"',
+      '<domain>. CAA 0 issue "letsencrypt.org; accounturi=<your account URL>"',
+      '<domain>. CAA 0 issuewild ";"'
+    ]);
+    expect(replace).toContain("ssh root@<new server> cat /data/coolify/proxy/acme.json | jq -r '.[].Account.Registration.uri'");
+    expect(replace).toContain("put the new account's URL in the first record before the proxy next renews");
+
+    // The old account is deactivated, the records are published and the CAA
+    // recheck time has passed before crt.sh is searched and certificates are
+    // revoked by domain control, and all of it before the customer gets anything.
+    const order = positions(replace, [
+      "Send the customer nothing below until the domain resolves only to the new server",
+      "run `node deactivate-account.mjs acme.json`",
+      "--reason keyCompromise",
+      "Publish these three records for the domain",
+      "Wait until 8 hours have passed since you cut the old server off in step 1",
+      "curl -s 'https://crt.sh/?q=<domain>&exclude=expired&deduplicate=Y&output=json'",
+      "--reason cessationOfOperation",
+      'docker exec "api-$NEW" node apps/api/dist/src/scripts/owner-recovery.js'
+    ]);
+    expect(order).toEqual(ascending(order));
+    // Every unexpired certificate but the new proxy's, whenever it was issued.
+    expect(replace).toContain("Then revoke every other unexpired certificate, whenever it was issued,");
+
+    // crt.sh is searched again once every validation from before the move
+    // has expired, so a certificate ordered on one is found.
+    const reuse = Number(/Let's Encrypt for up to (\d+) days/.exec(replace)?.[1]);
+    const recheck = step(recovery, 7);
+    const after = Number(/^(\d+) days after you cut the old server off in step 1,/.exec(recheck)?.[1]);
+    expect(after).toBeGreaterThan(reuse);
+    expect(recheck).toContain("list the domain's unexpired certificates on `crt.sh` again");
+    expect(recheck).toContain("replace the owner password and machine credentials again");
+
+    expect(prose(spec)).toContain("CAA records let only the new proxy's ACME account and the operator's order certificates");
+    expect(prose(spec)).toContain("is searched on crt.sh again once that window has passed");
+  });
+
+  it("deactivates the old proxy's ACME account with a request signed by its key", async () => {
+    const recovery = section(await read("docs/coolify.md"), "Recover from a break-in", 3);
+    const script = /\n( *)```js\n([\s\S]*?)\n\1```/.exec(recovery);
+    expect(script?.[2]).toContain("deactivate-account.mjs");
+    const code = (script?.[2] ?? "").replace(new RegExp(`^${script?.[1] ?? ""}`, "gm"), "");
+
+    // A fake Let's Encrypt, which hands out one nonce and accepts it once.
+    const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+    const posts: { header: unknown; payload: unknown; signed: boolean }[] = [];
+    let used = false;
+    const server = createServer((request, response) => {
+      const base = `http://${request.headers.host}`;
+      if (request.method === "GET" && request.url === "/directory") {
+        response.end(JSON.stringify({ newNonce: `${base}/acme/new-nonce` }));
+      } else if (request.method === "HEAD" && request.url === "/acme/new-nonce") {
+        response.setHeader("replay-nonce", "nonce-1").end();
+      } else if (request.method === "POST" && request.url === "/acme/acct/1") {
+        let body = "";
+        request.on("data", (chunk: Buffer) => (body += chunk.toString()));
+        request.on("end", () => {
+          const jws = JSON.parse(body) as { protected: string; payload: string; signature: string };
+          const header = JSON.parse(Buffer.from(jws.protected, "base64url").toString()) as { nonce: string };
+          const signed = verify("sha256", Buffer.from(`${jws.protected}.${jws.payload}`), publicKey, Buffer.from(jws.signature, "base64url"));
+          posts.push({ header, payload: JSON.parse(Buffer.from(jws.payload, "base64url").toString()), signed });
+          const fresh = !used && header.nonce === "nonce-1";
+          used = true;
+          response.statusCode = signed && fresh && request.headers["content-type"] === "application/jose+json" ? 200 : 400;
+          response.end(JSON.stringify(response.statusCode === 200 ? { status: "deactivated" } : { type: "urn:ietf:params:acme:error:badNonce", status: 400 }));
+        });
+      } else {
+        response.statusCode = 404;
+        response.end();
+      }
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const account = `http://127.0.0.1:${(server.address() as AddressInfo).port}/acme/acct/1`;
+    const dir = await mkdtemp(join(tmpdir(), "deactivate-account-"));
+    try {
+      await writeFile(join(dir, "deactivate-account.mjs"), code);
+      // Traefik's acme.json: one resolver's account, its key base64 PKCS#1 DER.
+      const acme = {
+        letsencrypt: {
+          Account: {
+            Email: "",
+            Registration: { body: { status: "valid" }, uri: account },
+            PrivateKey: privateKey.export({ type: "pkcs1", format: "der" }).toString("base64"),
+            KeyType: "4096"
+          },
+          Certificates: null
+        },
+        other: { Account: null, Certificates: null }
+      };
+      await writeFile(join(dir, "acme.json"), JSON.stringify(acme));
+      const run = () => promisify(execFile)("node", [join(dir, "deactivate-account.mjs"), join(dir, "acme.json")]);
+
+      expect((await run()).stdout).toBe(`${account} deactivated\n`);
+      expect(posts).toEqual([
+        { header: { alg: "RS256", kid: account, nonce: "nonce-1", url: account }, payload: { status: "deactivated" }, signed: true }
+      ]);
+      // A refusal fails the script, so the operator sees it.
+      await expect(run()).rejects.toMatchObject({ code: 1, stdout: "", stderr: expect.stringContaining(`${account} 400 `) });
+    } finally {
+      server.close();
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 
   it("links only to sections that exist", async () => {
