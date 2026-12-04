@@ -197,16 +197,19 @@ up as in [Backups and restore](self-hosting.md#backups-and-restore) or
 ### AWS S3 and compatible services
 
 Point `S3_ENDPOINT`, `S3_REGION`, `S3_ACCESS_KEY`, `S3_SECRET_KEY` and
-`S3_BUCKET` at the service, on both `api` and `worker`. Then you can drop
-the `minio` service.
+`S3_BUCKET` at the service, on both `api` and `worker`.
 
-- **Neither server deployment maps these settings.** Both Compose files fix
-  `S3_ENDPOINT` to `http://minio:9000` and `S3_ACCESS_KEY` to `ironside`, and
-  make `api` and `worker` wait for `minio` to be healthy. The self-host
-  bundle maps only `IRONSIDE_S3_BUCKET` and `IRONSIDE_S3_REGION`. To use
-  another service with the self-host bundle, set all five in
-  `compose.override.yaml` on `api` and `worker`. Coolify has no supported
-  way: it means editing the saved Compose text on every update.
+- **Only the bucket and region are mapped.** Both Compose files fix
+  `S3_ENDPOINT` to `http://minio:9000`, `S3_ACCESS_KEY` to `ironside` and
+  `S3_SECRET_KEY` to the MinIO root password. The self-host bundle maps
+  `IRONSIDE_S3_BUCKET` and `IRONSIDE_S3_REGION`, and Coolify maps
+  `S3_BUCKET` and `S3_REGION`. To use another service with the self-host
+  bundle, set all five in `compose.override.yaml` on `api` and `worker`.
+  Coolify has no supported way: it means editing the saved Compose text on
+  every update.
+- **Keep the `minio` service.** Both Compose files make `api` and `worker`
+  wait for `minio` to be healthy, so they do not start without it. It keeps
+  running, unused.
 - **Path-style requests.** The client always uses path-style URLs
   (`forcePathStyle: true` in `packages/storage/src/index.ts`), which MinIO
   needs. A service that accepts only virtual-hosted-style URLs will not
@@ -374,10 +377,24 @@ them.
   set, and then needs `Authorization: Bearer <token>`. Through `web` it is
   not reachable: nginx proxies only `/api/`, `/v1/` and `/health`.
 - **The worker's listener** serves `GET /metrics` on `METRICS_PORT` (default
-  `9464`), gated by the same token, and is its container health check. No
-  Compose file publishes it, so scrape `api:8788` and `worker:9464` from a
-  Prometheus on the Compose network, or publish the ports yourself
-  ([`spec/metrics-v1.md`](../spec/metrics-v1.md)).
+  `9464`) and is the worker's container health check. Unlike the API, it
+  needs the token only when `METRICS_TOKEN` is set, and without it serves
+  metrics to anyone (`serve` in `apps/worker/src/metrics.ts`). Both server
+  deployments always set the token.
+- **Scrape on the Compose network.** Neither server deployment publishes
+  either port. Scrape `api:8788` and `worker:9464` from a Prometheus on the
+  Compose network ([`spec/metrics-v1.md`](../spec/metrics-v1.md)). You may
+  publish the worker's port instead, with `METRICS_TOKEN` set, bound to a
+  private address: Docker-published ports bypass host firewalls such as ufw.
+- **Do not publish `api`'s port 8788.** Both Compose files set
+  `AUTH_TRUST_PROXY` to `"true"`, so a client that reaches 8788 directly
+  sends its own `X-Forwarded-For` and gets a fresh sign-in limit on every
+  attempt, and owner sign-in goes over plain HTTP
+  ([TLS and origins](#tls-and-origins)). If you must publish it, bind it to
+  a private address and set `AUTH_TRUST_PROXY` to `"false"` on `api` in the
+  self-host bundle's `compose.override.yaml`. Sign-in through `web` is then
+  limited by `web`'s address, one address for every client, as it already
+  is behind a TLS proxy.
 
 With several replicas, scrape each one. Counters are per process. The queue
 gauges are read from Redis at scrape time, so every worker reports the same

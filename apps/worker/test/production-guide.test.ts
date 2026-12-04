@@ -38,9 +38,9 @@ const readByCode = (code: string, name: string) =>
 const namedInCompose = (compose: string, name: string) =>
   new RegExp(`(?:^|\\s)(?:- )?${escape(name)}(?::|\\s*$)|\\$\\{${escape(name)}[:?}-]`, "m").test(compose);
 
-/** Upper-case names with an underscore that the guide writes alone in backticks. */
+/** Upper-case names with an underscore that the guide writes in backticks, alone or as `NAME=value`. */
 const backtickedNames = (guide: string) =>
-  [...new Set([...guide.matchAll(/`([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+)`/g)].map(([, name = ""]) => name))];
+  [...new Set([...guide.matchAll(/`([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+)(?:=[^`]*)?`/g)].map(([, name = ""]) => name))];
 
 /** Code constants the guide names, which are not environment variables. */
 const CONSTANTS = ["MAX_REQUEST_BODY_BYTES"];
@@ -59,6 +59,7 @@ describe("docs/production.md", () => {
     const compose = (await Promise.all(composeFiles.map(read))).join("\n");
     const names = backtickedNames(guide);
 
+    expect(backtickedNames("Set `AUTH_X=false`, then `AUTH_Y`.")).toEqual(["AUTH_X", "AUTH_Y"]);
     // A sanity floor: the guide's tables name well over this many.
     expect(names.length).toBeGreaterThan(30);
     const unknown = names.filter(
