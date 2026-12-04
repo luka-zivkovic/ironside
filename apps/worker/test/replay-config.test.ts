@@ -2,6 +2,7 @@ import { readFile } from "node:fs/promises";
 import { describe, expect, it } from "vitest";
 import { loadConfig } from "../src/config.js";
 import { replayPace } from "../src/replay/replay-runner.js";
+import { composeService } from "./support/compose.js";
 
 describe("replay configuration", () => {
   it("defaults to 50 batches per replay every 10 seconds", () => {
@@ -24,11 +25,20 @@ describe("replay configuration", () => {
     expect(loadConfig({ REPLAY_BATCH_SIZE: "1.5" }).replayBatchSize).toBe(50);
   });
 
-  it("passes both settings through the standard worker Compose service", async () => {
-    const compose = await readFile(new URL("../../../docker-compose.yml", import.meta.url), "utf8");
-    const worker = compose.split("\n  worker:")[1]?.split("\n  web:")[0];
-    expect(worker).toContain("REPLAY_INTERVAL_MS: ${REPLAY_INTERVAL_MS:-10000}");
-    expect(worker).toContain("REPLAY_BATCH_SIZE: ${REPLAY_BATCH_SIZE:-50}");
+  it("passes both settings to the worker in every shipped Compose file", async () => {
+    // None of the files uses env_file, so a setting a file does not name
+    // never reaches the worker (spec/self-host-release-v1.md).
+    for (const [path, prefix] of [
+      ["docker-compose.yml", ""],
+      ["deploy/coolify.yaml", ""],
+      // The bundle reads its settings under IRONSIDE_ names.
+      ["deploy/self-host/compose.yaml", "IRONSIDE_"]
+    ] as const) {
+      const compose = await readFile(new URL(`../../../${path}`, import.meta.url), "utf8");
+      const worker = composeService(compose, "worker");
+      expect(worker, path).toMatch(new RegExp(`^ +REPLAY_INTERVAL_MS: \\$\\{${prefix}REPLAY_INTERVAL_MS:-10000\\}$`, "m"));
+      expect(worker, path).toMatch(new RegExp(`^ +REPLAY_BATCH_SIZE: \\$\\{${prefix}REPLAY_BATCH_SIZE:-50\\}$`, "m"));
+    }
   });
 });
 

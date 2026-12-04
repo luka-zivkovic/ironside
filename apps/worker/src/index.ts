@@ -146,6 +146,7 @@ console.log(
 // batches never wait behind them; see spec/replay-v1.md.
 const replays = startReplayLoop({
   pool: pgPool,
+  clickhouse,
   storage,
   materializeBatch: createBatchMaterializer(processorDeps),
   defaultRetentionDays: config.defaultRetentionDays,
@@ -187,10 +188,13 @@ console.log(`ironside-worker: metrics on :${config.metricsPort}/metrics`);
 async function shutdown(): Promise<void> {
   scheduler.stop();
   recovery.stop();
-  replays.stop();
+  // Lets the replay batch in flight finish, so it does not leave its traces
+  // blocked behind a barrier until another worker takes the lease over.
+  const replaysStopped = replays.stop();
   rawRetention?.stop();
   metricsServer.close();
   await worker.close();
+  await replaysStopped;
   await queue.close();
   await closeEvaluatorLifecycleFence(pgPool);
   await closeLangfuseMergeLocks(pgPool);

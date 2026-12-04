@@ -251,7 +251,8 @@ describe("Managed-instance runbook in docs/coolify.md", () => {
     expect(scheduled.size).toBeGreaterThanOrEqual(4);
 
     // One psql run in the restored Service turns them all off: rules by their
-    // enabled flag, and replays, which have none, by cancelling them.
+    // enabled flag, and replays, which have none, by asking them to cancel,
+    // which the worker does at its first claim, before it replays a batch.
     const runs = [...docs.matchAll(/echo "((?:update \w+ set [^;"]+; ?)+)" \|\s+docker exec -i "([a-z]+)-\$([A-Z]+)" sh -c 'psql /g)].filter(
       (match) => match[1]?.includes("set enabled = false")
     );
@@ -261,7 +262,7 @@ describe("Managed-instance runbook in docs/coolify.md", () => {
     const disabled = [...(run?.[1] ?? "").matchAll(/update (\w+) set enabled = false;/g)].map((match) => match[1]);
     const cancelled = [
       ...(run?.[1] ?? "").matchAll(
-        /update (\w+) set status = 'cancelled', finished_at = now\(\) where status in \('queued', 'running'\);/g
+        /update (\w+) set cancel_requested = true where status in \('queued', 'running'\);/g
       )
     ].map((match) => match[1]);
     expect(new Set([...disabled, ...cancelled])).toEqual(scheduled);

@@ -48,16 +48,19 @@ create index ingest_replays_due_idx
   on ingest_replays (next_run_at)
   where status in ('queued', 'running');
 
--- Traces a replayed batch is rewriting. A replayed batch's raw-event refs are
--- already applied and cannot be marked pending again, so evaluator reads
--- treat these rows as pending instead, until the batch has published.
+-- Traces a replayed batch is rewriting, and the batch's raw object. A ref the
+-- live job already applied cannot be marked pending again, so evaluator reads
+-- treat these traces as pending instead, until the batch has published. A
+-- batch that does not finish leaves its rows for the worker to settle, which
+-- also marks the batch's refs applied (spec/replay-v1.md).
 create table ingest_replay_barriers (
   project_id text not null references projects(id) on delete cascade,
   trace_id text not null,
   replay_id text not null references ingest_replays(id) on delete cascade,
+  object_key text not null,
   source_activity_at timestamptz not null,
   created_at timestamptz not null default clock_timestamp(),
-  primary key (project_id, trace_id, replay_id)
+  primary key (project_id, trace_id, replay_id, object_key)
 );
 
 create index ingest_replay_barriers_replay_idx

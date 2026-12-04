@@ -1,14 +1,17 @@
+import { insertRawEventRefs, type ClickHouseClient } from "@ironside/clickhouse";
 import {
   checkpointIngestReplay,
   claimDueIngestReplay,
   finishIngestReplay,
   getProject,
+  getRawRetentionIntent,
   listIngestReplayBarrier,
   publishEvaluatorTraceActivities,
   releaseIngestReplay,
   releaseIngestReplayBarrier,
   renewIngestReplayLease,
   withEvaluatorDataWriteFence,
+  withRawRetentionObjectLock,
   type ClaimedIngestReplay,
   type IngestReplayProgress
 } from "@ironside/db";
@@ -42,6 +45,7 @@ export const REPLAY_MAX_ATTEMPTS = 5;
 
 export interface ReplayRunnerDeps {
   pool: Pool;
+  clickhouse: ClickHouseClient;
   storage: ObjectStorage;
   /** The live materialization step (createBatchMaterializer). */
   materializeBatch: (message: QueueMessage, options: MaterializeOptions) => Promise<MaterializeOutcome>;
@@ -52,6 +56,8 @@ export interface ReplayRunnerDeps {
   intervalMs: number;
   leaseMs?: number;
   now?: () => Date;
+  /** True once the worker is shutting down: the tick ends after the batch in flight. */
+  stopping?: () => boolean;
 }
 
 export interface ReplayTickResult {
@@ -79,7 +85,7 @@ type BatchOutcome =
 export async function runReplayTick(deps: ReplayRunnerDeps): Promise<ReplayTickResult> {
   const result: ReplayTickResult = { claimed: 0, replayed: 0, skipped: 0, finished: [] };
   const seen: string[] = [];
-  for (;;) {
+  while (!deps.stopping?.()) {
     // Each replay runs at most once per tick, whatever its interval.
     const replay = await claimDueIngestReplay(deps.pool, {
       leaseToken: ulid(),
@@ -99,6 +105,30 @@ async function runClaimedReplay(
   replay: ClaimedIngestReplay,
   result: ReplayTickResult
 ): Promise<void> {
+  try {
+    await processClaimedReplay(deps, replay, result);
+  } catch (error) {
+    // A failure outside a batch, such as listing raw objects, settling a
+    // barrier or saving progress, is a failed attempt too. The lease is freed
+    // and the error shown, and the claim after the last attempt ends the
+    // replay `failed`.
+    const message = error instanceof Error ? error.message : String(error);
+    console.error(`[replay] replay=${replay.id} ${message}`);
+    await releaseIngestReplay(deps.pool, {
+      id: replay.id,
+      leaseToken: replay.leaseToken,
+      nextRunInMs: deps.intervalMs,
+      failedAttempts: replay.failedAttempts + 1,
+      error: message
+    }).catch((releaseError: unknown) => console.error(`[replay] replay=${replay.id} release failed:`, releaseError));
+  }
+}
+
+async function processClaimedReplay(
+  deps: ReplayRunnerDeps,
+  replay: ClaimedIngestReplay,
+  result: ReplayTickResult
+): Promise<void> {
   const leaseMs = deps.leaseMs ?? DEFAULT_LEASE_MS;
   const finish = async (
     status: "succeeded" | "failed" | "cancelled",
@@ -107,7 +137,7 @@ async function runClaimedReplay(
     // Only the lease holder may publish and clear the barrier: a worker that
     // took the replay over may be writing behind it.
     if (!(await renewIngestReplayLease(deps.pool, { id: replay.id, leaseToken: replay.leaseToken, leaseMs }))) return;
-    await settleReplayBarrier(deps.pool, replay.id);
+    await settleReplayBarrier(deps, replay.id);
     if (await finishIngestReplay(deps.pool, { id: replay.id, leaseToken: replay.leaseToken, status, ...extra })) {
       result.finished.push({ id: replay.id, status });
       console.log(`[replay] replay=${replay.id} project=${replay.projectId} ${status}`);
@@ -117,7 +147,7 @@ async function runClaimedReplay(
   // A batch interrupted on an earlier claim can have left its barrier up. It
   // is tried again below, but may now be skipped (past retention, or pending
   // again), so publish what it already wrote before going on.
-  await settleReplayBarrier(deps.pool, replay.id);
+  await settleReplayBarrier(deps, replay.id);
   if (replay.cancelRequested) return finish("cancelled");
   if (replay.failedAttempts >= REPLAY_MAX_ATTEMPTS) return finish("failed", { error: replay.error });
 
@@ -139,7 +169,9 @@ async function runClaimedReplay(
 
   let processed = 0;
   for await (const candidate of candidates(deps.storage, replay, retentionCutoff)) {
-    if (processed >= pace.batchesPerClaim) {
+    // Shutting down, or this claim's share is done: free the lease, and the
+    // next claim carries on from the cursor.
+    if (deps.stopping?.() || processed >= pace.batchesPerClaim) {
       await releaseIngestReplay(deps.pool, { id: replay.id, leaseToken: replay.leaseToken, nextRunInMs: pace.nextRunInMs });
       return;
     }
@@ -300,32 +332,59 @@ async function* candidates(
  * so the rows it had already written get a version and no trace stays
  * blocked (spec/replay-v1.md).
  */
-export async function settleReplayBarrier(pool: Pool, replayId: string): Promise<number> {
+export async function settleReplayBarrier(
+  deps: Pick<ReplayRunnerDeps, "pool" | "clickhouse">,
+  replayId: string
+): Promise<number> {
+  const { pool } = deps;
   const rows = await listIngestReplayBarrier(pool, replayId);
-  const groups = new Map<string, { projectId: string; sourceActivityAt: string; traceIds: string[] }>();
+  const groups = new Map<string, { projectId: string; objectKey: string; sourceActivityAt: string; traceIds: string[] }>();
   for (const row of rows) {
-    const key = `${row.projectId}\u0000${row.sourceActivityAt}`;
-    const group = groups.get(key) ?? { projectId: row.projectId, sourceActivityAt: row.sourceActivityAt, traceIds: [] };
+    const key = JSON.stringify([row.projectId, row.objectKey, row.sourceActivityAt]);
+    const group = groups.get(key) ?? {
+      projectId: row.projectId,
+      objectKey: row.objectKey,
+      sourceActivityAt: row.sourceActivityAt,
+      traceIds: []
+    };
     group.traceIds.push(row.traceId);
     groups.set(key, group);
   }
-  for (const group of groups.values()) {
-    await withEvaluatorDataWriteFence(pool, () =>
-      publishEvaluatorTraceActivities(pool, {
-        projectId: group.projectId,
-        traceIds: group.traceIds,
-        sourceActivityAt: group.sourceActivityAt,
-        // A fresh id per settlement, so each one mints a new version.
-        activityId: `replay:${replayId}:settle:${ulid()}`
-      })
-    );
-    await releaseIngestReplayBarrier(pool, { projectId: group.projectId, replayId, traceIds: group.traceIds });
+  for (const { projectId, objectKey, sourceActivityAt, traceIds } of groups.values()) {
+    // Under the batch's raw-retention object lock, as the batch wrote.
+    await withRawRetentionObjectLock(pool, projectId, objectKey, async () => {
+      const retention = await getRawRetentionIntent(pool, projectId, objectKey);
+      await withEvaluatorDataWriteFence(pool, async () => {
+        await publishEvaluatorTraceActivities(pool, {
+          projectId,
+          traceIds,
+          sourceActivityAt,
+          // A fresh id per settlement, so each one mints a new version.
+          activityId: `replay:${replayId}:settle:${ulid()}`
+        });
+        // The batch may have marked these refs pending before it stopped. A
+        // trace today's mapper made from the batch for the first time has no
+        // other ref, so it would stay pending for good. An object retention
+        // has started deleting gets no new ref: retention skips an object
+        // with a pending ref, so this batch wrote none there.
+        if (retention?.state !== "executing" && retention?.state !== "complete") {
+          await insertRawEventRefs(
+            deps.clickhouse,
+            traceIds.map((traceId) => ({ projectId, traceId, objectKey, receivedAt: sourceActivityAt })),
+            sourceActivityAt,
+            true
+          );
+        }
+        await releaseIngestReplayBarrier(pool, { projectId, replayId, objectKey, traceIds });
+      });
+    });
   }
   return rows.length;
 }
 
 export interface ReplayLoop {
-  stop(): void;
+  /** Stops the loop after the batch in flight; resolves once its tick has ended. */
+  stop(): Promise<void>;
 }
 
 export function startReplayLoop(
@@ -335,25 +394,30 @@ export function startReplayLoop(
   }
 ): ReplayLoop {
   let stopped = false;
-  let running = false;
+  let running: Promise<void> | null = null;
   async function tick(): Promise<void> {
-    if (stopped || running) return;
-    running = true;
     try {
-      deps.onResult?.(await runReplayTick(deps));
+      // Not inlined in the optional call, which would skip the tick without onResult.
+      const result = await runReplayTick({ ...deps, stopping: () => stopped });
+      deps.onResult?.(result);
     } catch (error) {
       deps.onError?.(error);
     } finally {
-      running = false;
+      running = null;
     }
   }
-  const timer = setInterval(() => void tick(), deps.intervalMs);
+  function start(): void {
+    if (stopped || running) return;
+    running = tick();
+  }
+  const timer = setInterval(start, deps.intervalMs);
   timer.unref?.();
-  void tick();
+  start();
   return {
-    stop() {
+    async stop() {
       stopped = true;
       clearInterval(timer);
+      await running;
     }
   };
 }

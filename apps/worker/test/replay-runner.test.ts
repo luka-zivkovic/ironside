@@ -1,4 +1,11 @@
-import { createClickHouseClient, getTrace, insertTraces, runMigrations as runChMigrations } from "@ironside/clickhouse";
+import {
+  createClickHouseClient,
+  getTrace,
+  getTraceRawIndex,
+  insertTraces,
+  listPendingTraceRawRefIds,
+  runMigrations as runChMigrations
+} from "@ironside/clickhouse";
 import { mapNativeEvents } from "@ironside/mappers";
 import {
   cancelIngestReplay,
@@ -28,7 +35,12 @@ import {
   createIngestProcessor,
   type MaterializeOptions
 } from "../src/processors/ingest.js";
-import { REPLAY_MAX_ATTEMPTS, runReplayTick, type ReplayRunnerDeps } from "../src/replay/replay-runner.js";
+import {
+  REPLAY_MAX_ATTEMPTS,
+  runReplayTick,
+  startReplayLoop,
+  type ReplayRunnerDeps
+} from "../src/replay/replay-runner.js";
 
 vi.setConfig({ testTimeout: 30_000 });
 
@@ -48,7 +60,8 @@ const processorDeps = { storage, clickhouse, pool, retentionExecutionEnabled: tr
 const materializeBatch = createBatchMaterializer(processorDeps);
 const processLive = createIngestProcessor(processorDeps);
 
-const DAY_MS = 24 * 60 * 60 * 1000;
+const HOUR_MS = 60 * 60 * 1000;
+const DAY_MS = 24 * HOUR_MS;
 let organizationId: string;
 
 beforeAll(async () => {
@@ -134,6 +147,7 @@ async function storeOldProjection(batch: IngestBatch, oldName: string): Promise<
 function runnerDeps(overrides: Partial<ReplayRunnerDeps> = {}): ReplayRunnerDeps {
   return {
     pool,
+    clickhouse,
     storage,
     materializeBatch,
     defaultRetentionDays: 90,
@@ -152,6 +166,30 @@ async function settledTraceIds(projectId: string, replayId: string): Promise<str
     [projectId, `replay:${replayId}:settle:%`]
   );
   return result.rows.map((row) => row.trace_id);
+}
+
+/**
+ * The ClickHouse client, with `beforeInsert` awaited before every insert, so
+ * a test can look at the state a write sees or make the write fail.
+ */
+function clickhouseWith(beforeInsert: (table: string) => Promise<void>): typeof clickhouse {
+  return new Proxy(clickhouse, {
+    get(target, property) {
+      if (property === "insert") {
+        return async (params: Parameters<typeof clickhouse.insert>[0]) => {
+          await beforeInsert(params.table);
+          return target.insert(params);
+        };
+      }
+      const value: unknown = Reflect.get(target, property);
+      return typeof value === "function" ? value.bind(target) : value;
+    }
+  });
+}
+
+/** 00:00 UTC on the day `daysAgo` days before today. */
+function dayStart(daysAgo: number): number {
+  return Math.floor((Date.now() - daysAgo * DAY_MS) / DAY_MS) * DAY_MS;
 }
 
 function traceIdOf(batch: IngestBatch): string {
@@ -186,7 +224,9 @@ describe("replay runner", () => {
         activityId: `replay:${replay.id}:${batch.batchId}`
       })
     ).toEqual([traceId]);
+    // The batch released its own barrier: nothing was left for the replay to settle.
     expect(await listIngestReplayBarrier(pool, replay.id)).toEqual([]);
+    expect(await settledTraceIds(projectId, replay.id)).toEqual([]);
     expect(await getIngestReplay(pool, projectId, replay.id)).toMatchObject({
       status: "succeeded",
       batchesReplayed: 1,
@@ -196,6 +236,65 @@ describe("replay runner", () => {
       limitReached: false,
       error: null
     });
+  });
+
+  it("holds the barrier over every ClickHouse write of the batch", async () => {
+    const projectId = await createProject();
+    const traceId = `trace_${ulid()}`;
+    const batch = traceBatch(projectId, traceId, new Date(Date.now() - 60_000), "held");
+    await ingestLive(batch);
+    // Whether evaluator reads saw the trace as pending, at each insert.
+    const writes: [string, boolean][] = [];
+    const watching = createBatchMaterializer({
+      ...processorDeps,
+      clickhouse: clickhouseWith(async (table) => {
+        writes.push([table, (await listPendingEvaluatorImportTraceIds(pool, projectId, [traceId])).has(traceId)]);
+      })
+    });
+    const replay = await createIngestReplay(pool, { id: `replay_${ulid()}`, projectId, batchIds: [batch.batchId] });
+    await runReplayTick(runnerDeps({ materializeBatch: watching }));
+
+    expect((await getIngestReplay(pool, projectId, replay.id))?.status).toBe("succeeded");
+    // The pending ref, the trace row, then the applied ref after publication.
+    expect(writes).toEqual([
+      ["raw_event_refs", true],
+      ["traces", true],
+      ["raw_event_refs", true]
+    ]);
+    expect(await listPendingEvaluatorImportTraceIds(pool, projectId, [traceId])).toEqual(new Set());
+    expect(await settledTraceIds(projectId, replay.id)).toEqual([]);
+  });
+
+  it("applies the raw ref of a trace first mapped by a batch that never finished", async () => {
+    const projectId = await createProject();
+    const traceId = `trace_${ulid()}`;
+    // Stored but never mapped, as when a mapper fix now accepts the batch's
+    // event: no row or raw ref holds the trace yet.
+    const batch = traceBatch(projectId, traceId, new Date(Date.now() - 60_000), "first-mapped");
+    const { objectKey } = messageFor(batch);
+    await storage.putJson(objectKey, batch);
+    const failing = createBatchMaterializer({
+      ...processorDeps,
+      clickhouse: clickhouseWith(async (table) => {
+        if (table === "traces") throw new Error("clickhouse unavailable");
+      })
+    });
+    const replay = await createIngestReplay(pool, { id: `replay_${ulid()}`, projectId, batchIds: [batch.batchId] });
+
+    await runReplayTick(runnerDeps({ materializeBatch: failing }));
+    // The batch marked the trace's only ref pending before its row write failed.
+    expect(await listPendingTraceRawRefIds(clickhouse, projectId, [traceId])).toEqual(new Set([traceId]));
+    for (let attempt = 2; attempt <= REPLAY_MAX_ATTEMPTS; attempt += 1) {
+      await runReplayTick(runnerDeps({ materializeBatch: failing }));
+    }
+
+    expect((await getIngestReplay(pool, projectId, replay.id))?.status).toBe("failed");
+    expect(await listIngestReplayBarrier(pool, replay.id)).toEqual([]);
+    expect(await settledTraceIds(projectId, replay.id)).toEqual([traceId]);
+    // No ref is left pending, so exports, forwards, webhooks and evaluator
+    // reads are not held at the trace.
+    expect(await listPendingTraceRawRefIds(clickhouse, projectId, [traceId])).toEqual(new Set());
+    expect((await getTraceRawIndex(clickhouse, projectId, traceId, 10)).objectKeys).toEqual([objectKey]);
   });
 
   it("replays a range in receivedAt order and never reads or writes another project's batches", async () => {
@@ -290,7 +389,68 @@ describe("replay runner", () => {
     await storage.delete(pendingIngestObjectKey(pending.batchId));
   });
 
-  it("stops at the batch it is on when cancelled, and resumes after its cursor on the next claim", async () => {
+  it("resumes a range after its cursor on each claim, across days", async () => {
+    const projectId = await createProject();
+    const firstDay = dayStart(2);
+    // Two batches on each of two days.
+    const batches = [1, 2, 25, 26].map((hours) =>
+      traceBatch(projectId, `trace_${ulid()}`, new Date(firstDay + hours * HOUR_MS), `h${hours}`)
+    );
+    for (const batch of batches) await ingestLive(batch);
+    const seen: string[] = [];
+    const recording: ReplayRunnerDeps["materializeBatch"] = (message, options) => {
+      seen.push(message.batchId);
+      return materializeBatch(message, options);
+    };
+    const replay = await createIngestReplay(pool, {
+      id: `replay_${ulid()}`,
+      projectId,
+      receivedFrom: new Date(firstDay).toISOString(),
+      receivedTo: new Date(firstDay + 2 * DAY_MS).toISOString()
+    });
+
+    for (let tick = 1; tick <= batches.length; tick += 1) {
+      await runReplayTick(runnerDeps({ materializeBatch: recording, batchSize: 1 }));
+      // Each claim takes the next batch: none is replayed twice or passed over.
+      expect(seen).toEqual(batches.slice(0, tick).map((batch) => batch.batchId));
+    }
+    expect(await getIngestReplay(pool, projectId, replay.id)).toMatchObject({
+      status: "succeeded",
+      batchesReplayed: 4,
+      lastBatchId: batches[3]!.batchId
+    });
+  });
+
+  it("stops after the batch in flight when cancelled during a claim", async () => {
+    const projectId = await createProject();
+    const now = Date.now();
+    const batches = [3, 2, 1].map((minutes) =>
+      traceBatch(projectId, `trace_${ulid()}`, new Date(now - minutes * 60_000), `c${minutes}`)
+    );
+    for (const batch of batches) await ingestLive(batch);
+    const replay = await createIngestReplay(pool, {
+      id: `replay_${ulid()}`,
+      projectId,
+      batchIds: batches.map((batch) => batch.batchId)
+    });
+    const seen: string[] = [];
+    const cancelling: ReplayRunnerDeps["materializeBatch"] = async (message, options) => {
+      seen.push(message.batchId);
+      await cancelIngestReplay(pool, projectId, replay.id);
+      return materializeBatch(message, options);
+    };
+
+    const result = await runReplayTick(runnerDeps({ materializeBatch: cancelling }));
+    expect(result.finished).toEqual([{ id: replay.id, status: "cancelled" }]);
+    expect(seen).toEqual([batches[0]!.batchId]);
+    expect(await getIngestReplay(pool, projectId, replay.id)).toMatchObject({
+      status: "cancelled",
+      batchesReplayed: 1,
+      lastBatchId: batches[0]!.batchId
+    });
+  });
+
+  it("resumes after its cursor on the next claim, and a cancel between claims ends it there", async () => {
     const projectId = await createProject();
     const now = Date.now();
     const batches = [3, 2, 1].map((minutes) =>
@@ -354,6 +514,7 @@ describe("replay runner", () => {
       await holdIngestReplayBarrier(pool, {
         projectId: message.projectId,
         replayId: options.replay!.replayId,
+        objectKey: message.objectKey,
         traceIds: [traceId],
         sourceActivityAt: batch.receivedAt
       });
@@ -382,36 +543,134 @@ describe("replay runner", () => {
     expect(await settledTraceIds(projectId, replay.id)).toEqual([traceId]);
   });
 
-  it("settles the barrier of an interrupted batch that is skipped when tried again", async () => {
+  it("settles an interrupted batch's barrier on the next claim, even when the batch is then skipped", async () => {
     const projectId = await createProject();
     const traceId = `trace_${ulid()}`;
-    const batch = traceBatch(projectId, traceId, new Date(Date.now() - 60_000), "interrupted");
+    const now = Date.now();
+    const batch = traceBatch(projectId, traceId, new Date(now - 120_000), "interrupted");
+    const next = traceBatch(projectId, `trace_${ulid()}`, new Date(now - 60_000), "next");
     await ingestLive(batch);
+    await ingestLive(next);
     const interrupted = async (message: QueueMessage, options: MaterializeOptions) => {
       await holdIngestReplayBarrier(pool, {
         projectId: message.projectId,
         replayId: options.replay!.replayId,
+        objectKey: message.objectKey,
         traceIds: [traceId],
         sourceActivityAt: batch.receivedAt
       });
       throw new Error("worker stopped");
     };
-    const replay = await createIngestReplay(pool, { id: `replay_${ulid()}`, projectId, batchIds: [batch.batchId] });
-    await runReplayTick(runnerDeps({ materializeBatch: interrupted }));
+    const replay = await createIngestReplay(pool, {
+      id: `replay_${ulid()}`,
+      projectId,
+      batchIds: [batch.batchId, next.batchId]
+    });
+    await runReplayTick(runnerDeps({ materializeBatch: interrupted, batchSize: 1 }));
     expect(await listIngestReplayBarrier(pool, replay.id)).toHaveLength(1);
 
-    // On the retry the batch is pending again, so it is skipped, not rewritten.
+    // On the retry the batch is pending again, so it is skipped, not
+    // rewritten, and the claim ends before the replay does.
     await storage.putJson(pendingIngestObjectKey(batch.batchId), messageFor(batch));
-    const result = await runReplayTick(runnerDeps());
+    await runReplayTick(runnerDeps({ batchSize: 1 }));
     await storage.delete(pendingIngestObjectKey(batch.batchId));
 
-    expect(result.finished).toEqual([{ id: replay.id, status: "succeeded" }]);
     expect(await getIngestReplay(pool, projectId, replay.id)).toMatchObject({
+      status: "running",
       batchesReplayed: 0,
       batchesSkipped: { missing: 0, pending: 1, expired: 0, invalid: 0 }
     });
     expect(await listIngestReplayBarrier(pool, replay.id)).toEqual([]);
     expect(await listPendingEvaluatorImportTraceIds(pool, projectId, [traceId])).toEqual(new Set());
     expect(await settledTraceIds(projectId, replay.id)).toEqual([traceId]);
+
+    const result = await runReplayTick(runnerDeps({ batchSize: 1 }));
+    expect(result.finished).toEqual([{ id: replay.id, status: "succeeded" }]);
+    expect((await getIngestReplay(pool, projectId, replay.id))?.batchesReplayed).toBe(1);
+  });
+
+  it(`counts a failure outside a batch as an attempt, and ends the replay failed after ${REPLAY_MAX_ATTEMPTS}`, async () => {
+    const projectId = await createProject();
+    const replay = await createIngestReplay(pool, { id: `replay_${ulid()}`, projectId, batchIds: [ulid()] });
+    // Looking for the listed batch's raw object fails before any batch runs.
+    const refusing = {
+      ...storage,
+      exists: async () => {
+        throw new Error("storage refused HEAD");
+      }
+    };
+
+    await runReplayTick(runnerDeps({ storage: refusing }));
+    expect(await getIngestReplay(pool, projectId, replay.id)).toMatchObject({
+      status: "running",
+      failedAttempts: 1,
+      error: "storage refused HEAD"
+    });
+    // The lease is freed, so each tick claims the replay again.
+    for (let attempt = 2; attempt <= REPLAY_MAX_ATTEMPTS; attempt += 1) {
+      expect((await runReplayTick(runnerDeps({ storage: refusing }))).claimed).toBe(1);
+    }
+    expect((await getIngestReplay(pool, projectId, replay.id))?.failedAttempts).toBe(REPLAY_MAX_ATTEMPTS);
+
+    const result = await runReplayTick(runnerDeps({ storage: refusing }));
+    expect(result.finished).toEqual([{ id: replay.id, status: "failed" }]);
+    expect(await getIngestReplay(pool, projectId, replay.id)).toMatchObject({
+      status: "failed",
+      error: "storage refused HEAD"
+    });
+  });
+
+  it("stops the loop after the batch in flight, and leaves the rest to the next claim", async () => {
+    const projectId = await createProject();
+    const now = Date.now();
+    const batches = [2, 1].map((minutes) =>
+      traceBatch(projectId, `trace_${ulid()}`, new Date(now - minutes * 60_000), `s${minutes}`)
+    );
+    for (const batch of batches) await ingestLive(batch);
+    const replay = await createIngestReplay(pool, {
+      id: `replay_${ulid()}`,
+      projectId,
+      batchIds: batches.map((batch) => batch.batchId)
+    });
+    let entered!: () => void;
+    const inFlight = new Promise<void>((resolve) => (entered = resolve));
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const seen: string[] = [];
+    const gated: ReplayRunnerDeps["materializeBatch"] = async (message, options) => {
+      seen.push(message.batchId);
+      entered();
+      await gate;
+      return materializeBatch(message, options);
+    };
+
+    const loop = startReplayLoop(runnerDeps({ materializeBatch: gated, intervalMs: 60_000 }));
+    await inFlight;
+    let stopped = false;
+    const stopping = loop.stop().then(() => {
+      stopped = true;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(stopped).toBe(false);
+    release();
+    await stopping;
+
+    expect(seen).toEqual([batches[0]!.batchId]);
+    expect(await getIngestReplay(pool, projectId, replay.id)).toMatchObject({
+      status: "running",
+      batchesReplayed: 1,
+      lastBatchId: batches[0]!.batchId
+    });
+    expect(await listIngestReplayBarrier(pool, replay.id)).toEqual([]);
+    const lease = await pool.query<{ lease_token: string | null }>(
+      "select lease_token from ingest_replays where id = $1",
+      [replay.id]
+    );
+    expect(lease.rows[0]?.lease_token).toBeNull();
+
+    await pool.query("update ingest_replays set next_run_at = now() where id = $1", [replay.id]);
+    const result = await runReplayTick(runnerDeps());
+    expect(result.finished).toEqual([{ id: replay.id, status: "succeeded" }]);
+    expect((await getIngestReplay(pool, projectId, replay.id))?.batchesReplayed).toBe(2);
   });
 });

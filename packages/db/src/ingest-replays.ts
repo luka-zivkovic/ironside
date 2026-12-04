@@ -295,33 +295,34 @@ export async function finishIngestReplay(
 }
 
 /**
- * Marks traces a replayed batch is about to rewrite. Evaluator reads treat
- * them as pending (listPendingEvaluatorImportTraceIds) until released.
+ * Marks traces a replayed batch, stored at `objectKey`, is about to rewrite.
+ * Evaluator reads treat them as pending (listPendingEvaluatorImportTraceIds)
+ * until released.
  */
 export async function holdIngestReplayBarrier(
   pool: Pool,
-  input: { projectId: string; replayId: string; traceIds: string[]; sourceActivityAt: string }
+  input: { projectId: string; replayId: string; objectKey: string; traceIds: string[]; sourceActivityAt: string }
 ): Promise<void> {
   const traceIds = [...new Set(input.traceIds)].filter(Boolean);
   if (traceIds.length === 0) return;
   await pool.query(
-    `insert into ingest_replay_barriers (project_id, trace_id, replay_id, source_activity_at)
-     select $1, trace_id, $3, $4::timestamptz from unnest($2::text[]) as trace_id
-     on conflict (project_id, trace_id, replay_id) do nothing`,
-    [input.projectId, traceIds, input.replayId, input.sourceActivityAt]
+    `insert into ingest_replay_barriers (project_id, trace_id, replay_id, object_key, source_activity_at)
+     select $1, trace_id, $3, $4, $5::timestamptz from unnest($2::text[]) as trace_id
+     on conflict (project_id, trace_id, replay_id, object_key) do nothing`,
+    [input.projectId, traceIds, input.replayId, input.objectKey, input.sourceActivityAt]
   );
 }
 
 export async function releaseIngestReplayBarrier(
   pool: Pool,
-  input: { projectId: string; replayId: string; traceIds: string[] }
+  input: { projectId: string; replayId: string; objectKey: string; traceIds: string[] }
 ): Promise<void> {
   const traceIds = [...new Set(input.traceIds)].filter(Boolean);
   if (traceIds.length === 0) return;
   await pool.query(
     `delete from ingest_replay_barriers
-      where project_id = $1 and replay_id = $2 and trace_id = any($3::text[])`,
-    [input.projectId, input.replayId, traceIds]
+      where project_id = $1 and replay_id = $2 and object_key = $3 and trace_id = any($4::text[])`,
+    [input.projectId, input.replayId, input.objectKey, traceIds]
   );
 }
 
@@ -329,17 +330,23 @@ export async function releaseIngestReplayBarrier(
 export async function listIngestReplayBarrier(
   pool: Pool,
   replayId: string
-): Promise<{ projectId: string; traceId: string; sourceActivityAt: string }[]> {
-  const result = await pool.query<{ project_id: string; trace_id: string; source_activity_at: Date }>(
-    `select project_id, trace_id, source_activity_at
+): Promise<{ projectId: string; traceId: string; objectKey: string; sourceActivityAt: string }[]> {
+  const result = await pool.query<{
+    project_id: string;
+    trace_id: string;
+    object_key: string;
+    source_activity_at: Date;
+  }>(
+    `select project_id, trace_id, object_key, source_activity_at
        from ingest_replay_barriers
       where replay_id = $1
-      order by trace_id`,
+      order by object_key, trace_id`,
     [replayId]
   );
   return result.rows.map((row) => ({
     projectId: row.project_id,
     traceId: row.trace_id,
+    objectKey: row.object_key,
     sourceActivityAt: row.source_activity_at.toISOString()
   }));
 }

@@ -301,12 +301,15 @@ export function createBatchMaterializer(deps: IngestProcessorDeps) {
       const annotationOnlyRawRefs = rawRefs.filter((ref) => !snapshotTraceIds.has(ref.traceId));
 
       await withEvaluatorDataWriteFence(deps.pool, async () => {
-        // A replayed batch's refs are already applied and cannot become
-        // pending again, so its traces wait behind a replay barrier instead.
+        // A ref the live job already applied cannot become pending again, so
+        // a replayed batch's traces wait behind a replay barrier instead. If
+        // the batch does not finish, the replay settles the barrier, which
+        // also applies the refs marked pending below (spec/replay-v1.md).
         if (replay) {
           await holdIngestReplayBarrier(deps.pool, {
             projectId,
             replayId: replay.replayId,
+            objectKey,
             traceIds: [...snapshotTraceIds],
             sourceActivityAt: batch.receivedAt
           });
@@ -390,6 +393,7 @@ export function createBatchMaterializer(deps: IngestProcessorDeps) {
           await releaseIngestReplayBarrier(deps.pool, {
             projectId,
             replayId: replay.replayId,
+            objectKey,
             traceIds: [...snapshotTraceIds]
           });
         }

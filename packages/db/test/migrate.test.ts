@@ -72,7 +72,7 @@ describe("runMigrations (postgres)", () => {
       },
       {
         id: "0007_ingest_replays",
-        checksum: "f2ccb511f96c186d2c1746ac6109bb883152696d0469445b09f10acee3e34664"
+        checksum: "19d3332c9b2cc280cb5ea0b7f4fcb1bc80fc2d2a1686db80c0721c8f2be10fa5"
       }
     ]);
     expect((await pool.query("select to_regclass('api_keys') as table_name")).rows).toEqual([

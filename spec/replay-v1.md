@@ -137,24 +137,32 @@ happens whether or not the replay changed the trace's rows.
 
 **Evaluator barrier.** Live ingest stops evaluator reads of a trace while its
 rows are written by marking the batch's raw-event reference pending. A
-replayed batch's reference is already applied, and ClickHouse keeps the
-highest `applied`, so it cannot be marked pending again. A replay instead
-inserts one `ingest_replay_barriers` row per trace the batch touches, before
-its first ClickHouse write, and deletes them after publication and the
-applied raw-event references. `listPendingEvaluatorImportTraceIds` returns
-these traces with the pending pull imports, so the evaluator routes, exports,
-forwards and webhooks treat them as pending (`409`, or a blocked feed page)
-for that window.
+reference the live job already applied cannot be marked pending again, since
+ClickHouse keeps the highest `applied`. A replay instead inserts one
+`ingest_replay_barriers` row per trace the batch touches, with the batch's
+raw object key, before its first ClickHouse write, and deletes them after
+publication and the applied raw-event references.
+`listPendingEvaluatorImportTraceIds` returns these traces with the pending
+pull imports, so the evaluator routes, exports, forwards and webhooks treat
+them as pending (`409`, or a blocked feed page) for that window. The replay
+still writes the pending references a live job writes. They change nothing
+for a reference already applied, but they are the only reference of a trace
+today's mapper produces from the batch for the first time, and they keep raw
+retention off the object while its rows are written.
 
-A batch that throws or whose worker dies leaves its barrier rows up. The
-worker settles them each time it claims the replay, and again when the
-replay ends with any status: it publishes those traces under
+A batch that throws or whose worker dies leaves its barrier rows up, and can
+leave such a first reference pending. The worker settles the rows each time
+it claims the replay, and again when the replay ends with any status. Under
+the batch's raw-retention object lock, it publishes those traces under
 `replay:<replayId>:settle:<ulid>`, a fresh id each time so each settlement is
-a new version, then deletes the rows. The content the batch already wrote
-therefore gets a version even when the retried batch is then skipped (for
-example, it has passed the retention cutoff), and no trace stays blocked.
-Only the lease holder settles: a worker renews its lease first and stops if
-it lost it.
+a new version, writes their references to the batch's object as applied,
+then deletes the rows. It writes no reference when retention has started or
+finished deleting the object; the batch wrote none there, because retention
+skips an object with a pending reference. The content the batch already
+wrote therefore gets a version even when the retried batch is then skipped
+(for example, it has passed the retention cutoff), and no trace stays
+blocked, behind the barrier or a pending reference. Only the lease holder
+settles: a worker renews its lease first and stops if it lost it.
 
 ## Retention
 
@@ -211,22 +219,46 @@ the worker that took over; both write the same rows.
 A batch that throws ends the tick and is tried again on the next one. After 5
 failed attempts at the same batch the replay ends `failed`, with
 `batch <batchId>: <message>` as its `error`; `lastBatchId` is the last batch
-that finished.
+that finished. A failure outside a batch, such as looking up raw objects,
+settling a barrier or saving progress, frees the lease and records its
+message as `error`, and counts as an attempt too: the claim after the fifth
+ends the replay `failed`, once it has settled the barrier.
+
+A worker that is shutting down finishes the batch in flight, frees the lease
+and stops before it closes its connections, so the batch releases its own
+barrier and the next claim carries on from the cursor.
 
 ## Verified
 
 `apps/worker/test/replay-runner.test.ts` runs against Postgres, ClickHouse and
-MinIO, in its own schema and database. It covers a trace whose stored row came
-from an older mapper being rewritten by a replay, with a new evaluator version
-and no barrier left; a range replayed in receivedAt order that leaves a batch
-outside the range alone; another project's batch id counted `missing` with
-that project's trace unchanged; `pending`, `expired`, `missing` and `invalid`
-skips; a replay resuming after its cursor and stopping when cancelled; a
-leased replay left to its holder until the lease expires; and five failed
-attempts ending the replay `failed`, with the barrier blocking evaluator reads
-until it is settled; a barrier left by a batch that is skipped on retry
-being settled while the replay still succeeds; and the pace a
-`rateLimitPerMinute` override sets (`replay-config.test.ts`).
+MinIO, in its own schema and database. It covers:
+
+- a trace whose stored row came from an older mapper being rewritten by a
+  replay, with a new evaluator version, and the batch releasing its own
+  barrier;
+- the barrier held over every ClickHouse write of a batch;
+- a trace first mapped by a batch whose row write keeps failing: after the
+  replay fails, its reference is applied and nothing is left pending;
+- a range replayed in receivedAt order that leaves a batch outside the range
+  alone, and another project's batch id counted `missing` with that
+  project's trace unchanged;
+- `pending`, `expired`, `missing` and `invalid` skips;
+- a range resuming after its cursor on each claim, across days, and a list
+  resuming after its cursor;
+- a cancel during a claim stopping after the batch in flight, and a cancel
+  between claims ending the replay at the next claim;
+- a leased replay left to its holder until the lease expires;
+- five failed attempts at a batch ending the replay `failed`, with the
+  barrier blocking evaluator reads until it is settled;
+- a barrier left by an interrupted batch being settled at the next claim,
+  while the replay goes on, when the batch is then skipped;
+- five failures outside a batch ending the replay `failed`;
+- a stopped loop finishing the batch in flight and freeing the lease.
+
+`apps/worker/test/replay-config.test.ts` covers the settings, their presence
+in all three Compose files, and the pace a `rateLimitPerMinute` override
+sets.
+
 `apps/api/test/replays.test.ts` covers create, list, get and cancel, `401`
 without a session, `409` for a second active replay and for cancelling a
 finished one, `404` for another project's replay id and for another
