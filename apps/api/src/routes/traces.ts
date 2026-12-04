@@ -2,6 +2,7 @@ import {
   getAggregates,
   getTrace,
   listObservationsForTrace,
+  listScoresForTrace,
   listTraceMetrics,
   listTraces
 } from "@ironside/clickhouse";
@@ -9,10 +10,11 @@ import type { ClickHouseClient, TraceFilter } from "@ironside/clickhouse";
 import {
   aggregatesQuerySchema,
   listTracesQuerySchema,
+  scoreOrigin,
   type AggregatesQuery,
   type AggregatesResponse,
   type ListTracesResponse,
-  type TraceTreeResponse
+  type TraceDetailResponse
 } from "@ironside/shared";
 import { Hono } from "hono";
 import type { AuthEnv } from "../middleware/auth.js";
@@ -136,15 +138,16 @@ export function tracesRoutes(deps: TracesDeps): Hono<AuthEnv> {
     const projectId = c.get("projectId");
     const traceId = c.req.param("id");
 
-    const [trace, observationRows] = await Promise.all([
+    const [trace, observationRows, scoreRows] = await Promise.all([
       getTrace(deps.clickhouse, projectId, traceId),
-      listObservationsForTrace(deps.clickhouse, projectId, traceId)
+      listObservationsForTrace(deps.clickhouse, projectId, traceId),
+      listScoresForTrace(deps.clickhouse, projectId, traceId)
     ]);
     if (!trace) {
       return c.json({ error: "trace not found" }, 404);
     }
 
-    const response: TraceTreeResponse = {
+    const response: TraceDetailResponse = {
       id: trace.id,
       timestamp: trace.timestamp,
       name: trace.name,
@@ -157,7 +160,25 @@ export function tracesRoutes(deps: TracesDeps): Hono<AuthEnv> {
       metadata: trace.metadata,
       input: safeJsonParse(trace.input),
       output: safeJsonParse(trace.output),
-      observations: buildObservationTree(observationRows)
+      observations: buildObservationTree(observationRows),
+      scores: scoreRows.map((row) => {
+        const importSource = row.import_source;
+        const origin = scoreOrigin({ source: row.source, importSource, metadata: row.metadata });
+        return {
+          id: row.id,
+          observationId: row.observation_id || null,
+          name: row.name,
+          dataType: row.data_type,
+          value: row.value,
+          stringValue: row.string_value,
+          source: row.source,
+          importSource,
+          evaluatorProvider: origin === "evaluator" ? (row.metadata.evaluatorProvider ?? null) : null,
+          origin,
+          comment: row.comment,
+          timestamp: row.timestamp
+        };
+      })
     };
 
     return c.json(response, 200);

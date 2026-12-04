@@ -147,6 +147,53 @@ export const traceTreeResponseSchema = z.object({
 });
 export type TraceTreeResponse = z.infer<typeof traceTreeResponseSchema>;
 
+/**
+ * Where a score came from, as the viewer labels it. Stored scores only carry
+ * `source` (api, eval, annotation) and, for pull imports, `import_source`;
+ * evaluator writeback (`POST /api/v1/evaluator/scores`) is told apart by the
+ * `evaluatorProvider` metadata that route always sets.
+ */
+export const scoreOriginSchema = z.enum(["native", "manual", "import", "evaluator"]);
+export type ScoreOrigin = z.infer<typeof scoreOriginSchema>;
+
+export function scoreOrigin(score: {
+  source: string;
+  importSource: string | null;
+  metadata: Record<string, string>;
+}): ScoreOrigin {
+  if (score.importSource) return "import";
+  if (score.source === "eval" && score.metadata.evaluatorProvider) return "evaluator";
+  if (score.source === "annotation") return "manual";
+  return "native";
+}
+
+export const traceScoreSchema = z.object({
+  id: z.string(),
+  /** Null for a trace-level score. May name an observation that is not in the tree. */
+  observationId: z.string().nullable(),
+  name: z.string(),
+  dataType: z.string(),
+  /** Numeric value; null for categorical scores, whose value is `stringValue`. */
+  value: z.number().nullable(),
+  stringValue: z.string().nullable(),
+  /** The stored source: api, eval or annotation. */
+  source: z.string(),
+  /** langfuse or langsmith for a pulled score, otherwise null. */
+  importSource: z.string().nullable(),
+  /** The evaluator's `provider` (e.g. rubrist) for evaluator writeback, otherwise null. */
+  evaluatorProvider: z.string().nullable(),
+  origin: scoreOriginSchema,
+  comment: z.string().nullable(),
+  timestamp: z.string()
+});
+export type TraceScore = z.infer<typeof traceScoreSchema>;
+
+/** The owner viewer's trace detail: the tree plus the trace's scores, oldest first. */
+export const traceDetailResponseSchema = traceTreeResponseSchema.extend({
+  scores: z.array(traceScoreSchema)
+});
+export type TraceDetailResponse = z.infer<typeof traceDetailResponseSchema>;
+
 // Project-explicit trace aggregates — same filter surface as list, no
 // pagination (cursor/limit are meaningless for an aggregate).
 export const aggregatesQuerySchema = listTracesQuerySchema.omit({

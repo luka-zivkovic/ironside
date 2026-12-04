@@ -1,12 +1,13 @@
 import {
   createClickHouseClient,
   insertObservations,
+  insertScores,
   insertTraces,
   runMigrations as runChMigrations
 } from "@ironside/clickhouse";
 import { runMigrations as runPgMigrations } from "@ironside/db";
 import { createIngestQueue } from "@ironside/queue";
-import type { Observation, Trace } from "@ironside/shared";
+import type { Observation, Score, Trace, TraceScore } from "@ironside/shared";
 import { createObjectStorage } from "@ironside/storage";
 import { Redis } from "ioredis";
 import { Pool } from "pg";
@@ -140,9 +141,11 @@ describe("GET /api/v1/traces/:id", () => {
           usageDetails: Record<string, number>;
         }[];
       }[];
+      scores: unknown[];
     };
 
     expect(body.id).toBe(traceId);
+    expect(body.scores).toEqual([]);
     expect(body.name).toBe("checkout");
     expect(body.input).toEqual({ cart: ["sku_1"] });
     expect(body.output).toEqual({ total: 42 });
@@ -157,6 +160,176 @@ describe("GET /api/v1/traces/:id", () => {
       input_tokens: 10,
       output_tokens: 20
     });
+  });
+
+  it("returns the trace's scores, trace- and observation-level, with their origin", async () => {
+    const traceId = `trace_${ulid()}`;
+    const observationId = `obs_${ulid()}`;
+    const eventTs = new Date().toISOString();
+    await insertTraces(
+      clickhouse,
+      [{ id: traceId, projectId, timestamp: eventTs, tags: [], metadata: {} }],
+      { eventTs }
+    );
+    await insertObservations(
+      clickhouse,
+      [
+        {
+          id: observationId,
+          traceId,
+          projectId,
+          type: "generation",
+          name: "answer",
+          startTime: eventTs,
+          level: "default",
+          metadata: {}
+        }
+      ],
+      { eventTs }
+    );
+
+    const base = { traceId, projectId, metadata: {} };
+    const native: Score = {
+      ...base,
+      id: `score_${ulid()}`,
+      name: "helpfulness",
+      dataType: "numeric",
+      value: 0.75,
+      source: "api",
+      timestamp: "2026-07-12T00:00:01.000Z"
+    };
+    const manual: Score = {
+      ...base,
+      id: `score_${ulid()}`,
+      observationId,
+      name: "tone",
+      dataType: "categorical",
+      stringValue: "friendly",
+      source: "annotation",
+      comment: "reads well",
+      timestamp: "2026-07-12T00:00:02.000Z"
+    };
+    const rubrist: Score = {
+      ...base,
+      id: `score_${ulid()}`,
+      observationId,
+      name: "faithfulness",
+      dataType: "numeric",
+      value: 1,
+      source: "eval",
+      comment: "pass: grounded",
+      timestamp: "2026-07-12T00:00:03.000Z",
+      metadata: {
+        evaluatorProvider: "rubrist",
+        evaluatorVersionId: "v1",
+        criterionKey: "faith",
+        assessmentLabel: "pass"
+      }
+    };
+    const imported: Score = {
+      ...base,
+      id: `score_${ulid()}`,
+      name: "correctness",
+      dataType: "numeric",
+      value: 0,
+      source: "eval",
+      timestamp: "2026-07-12T00:00:04.000Z"
+    };
+    await insertScores(clickhouse, [native, manual, rubrist], { eventTs });
+    await insertScores(clickhouse, [imported], { eventTs, importSource: "langfuse" });
+
+    const res = await get(`/api/v1/traces/${traceId}`);
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { scores: TraceScore[] };
+
+    expect(body.scores).toEqual([
+      {
+        id: native.id,
+        observationId: null,
+        name: "helpfulness",
+        dataType: "numeric",
+        value: 0.75,
+        stringValue: null,
+        source: "api",
+        importSource: null,
+        evaluatorProvider: null,
+        origin: "native",
+        comment: null,
+        timestamp: "2026-07-12T00:00:01.000Z"
+      },
+      {
+        id: manual.id,
+        observationId,
+        name: "tone",
+        dataType: "categorical",
+        value: null,
+        stringValue: "friendly",
+        source: "annotation",
+        importSource: null,
+        evaluatorProvider: null,
+        origin: "manual",
+        comment: "reads well",
+        timestamp: "2026-07-12T00:00:02.000Z"
+      },
+      {
+        id: rubrist.id,
+        observationId,
+        name: "faithfulness",
+        dataType: "numeric",
+        value: 1,
+        stringValue: null,
+        source: "eval",
+        importSource: null,
+        evaluatorProvider: "rubrist",
+        origin: "evaluator",
+        comment: "pass: grounded",
+        timestamp: "2026-07-12T00:00:03.000Z"
+      },
+      {
+        id: imported.id,
+        observationId: null,
+        name: "correctness",
+        dataType: "numeric",
+        value: 0,
+        stringValue: null,
+        source: "eval",
+        importSource: "langfuse",
+        evaluatorProvider: null,
+        origin: "import",
+        comment: null,
+        timestamp: "2026-07-12T00:00:04.000Z"
+      }
+    ]);
+  });
+
+  it("never returns a score from another project, even on a trace with the same id", async () => {
+    const traceId = `trace_${ulid()}`;
+    const eventTs = new Date().toISOString();
+    await insertTraces(
+      clickhouse,
+      [
+        { id: traceId, projectId, timestamp: eventTs, tags: [], metadata: {} },
+        { id: traceId, projectId: otherProjectId, timestamp: eventTs, tags: [], metadata: {} }
+      ],
+      { eventTs }
+    );
+    const ours: Score = {
+      id: `score_${ulid()}`,
+      traceId,
+      projectId,
+      name: "ours",
+      dataType: "numeric",
+      value: 1,
+      source: "api",
+      metadata: {}
+    };
+    const theirs: Score = { ...ours, id: `score_${ulid()}`, projectId: otherProjectId, name: "theirs" };
+    await insertScores(clickhouse, [ours, theirs], { eventTs });
+
+    const res = await get(`/api/v1/traces/${traceId}`);
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { scores: TraceScore[] };
+    expect(body.scores.map((score) => score.id)).toEqual([ours.id]);
   });
 
   it("rejects requests without a valid API key", async () => {

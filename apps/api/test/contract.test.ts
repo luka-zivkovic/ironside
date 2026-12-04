@@ -9,7 +9,7 @@ import { createIngestQueue } from "@ironside/queue";
 import {
   aggregatesResponseSchema,
   listTracesResponseSchema,
-  traceTreeResponseSchema
+  traceDetailResponseSchema
 } from "@ironside/shared";
 import { createObjectStorage } from "@ironside/storage";
 import { Redis } from "ioredis";
@@ -102,10 +102,10 @@ describe("GET /api/v1/traces — contract", () => {
 });
 
 describe("GET /api/v1/traces/:id — contract", () => {
-  it("response matches traceTreeResponseSchema with correctly nested observations", async () => {
+  it("response matches traceDetailResponseSchema with correctly nested observations", async () => {
     const res = await get(`/api/v1/traces/${fixture.richTraceId}`);
     expect(res.status).toBe(200);
-    const parseResult = traceTreeResponseSchema.safeParse(await res.json());
+    const parseResult = traceDetailResponseSchema.safeParse(await res.json());
     expect(
       parseResult.success,
       JSON.stringify(parseResult.success ? null : parseResult.error.issues)
@@ -128,10 +128,11 @@ describe("GET /api/v1/traces/:id — contract", () => {
   it("a trace with no observations still matches the schema with an empty tree", async () => {
     const res = await get(`/api/v1/traces/${fixture.bareTraceId}`);
     expect(res.status).toBe(200);
-    const parseResult = traceTreeResponseSchema.safeParse(await res.json());
+    const parseResult = traceDetailResponseSchema.safeParse(await res.json());
     expect(parseResult.success).toBe(true);
     if (!parseResult.success) return;
     expect(parseResult.data.observations).toEqual([]);
+    expect(parseResult.data.scores).toEqual([]);
   });
 });
 

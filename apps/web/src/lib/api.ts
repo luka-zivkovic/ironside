@@ -10,7 +10,7 @@ import {
   projectEnvironmentSchema,
   listTracesResponseSchema,
   listProjectsResponseSchema,
-  traceTreeResponseSchema,
+  traceDetailResponseSchema,
   viewerConfigResponseSchema,
   type AggregatesResponse,
   type CreatedMachineCredential,
@@ -21,7 +21,7 @@ import {
   type MachineCredentialPreset,
   type ListProjectsResponse,
   type ListTracesResponse,
-  type TraceTreeResponse,
+  type TraceDetailResponse,
   type ViewerConfigResponse
 } from "@ironside/shared/browser";
 
@@ -121,10 +121,10 @@ export async function fetchTraces(projectId: string, params: ListTracesParams): 
   return listTracesResponseSchema.parse(await response.json());
 }
 
-export async function fetchTraceTree(projectId: string, traceId: string): Promise<TraceTreeResponse> {
+export async function fetchTraceTree(projectId: string, traceId: string): Promise<TraceDetailResponse> {
   const response = await apiFetch(projectPath(projectId, `/traces/${encodeURIComponent(traceId)}`));
   if (!response.ok) throw await apiErrorFromResponse(response, "Failed to fetch trace");
-  return traceTreeResponseSchema.parse(await response.json());
+  return traceDetailResponseSchema.parse(await response.json());
 }
 
 export async function fetchAggregates(

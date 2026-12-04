@@ -1,10 +1,11 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { MemoryRouter } from "react-router-dom";
-import type { ObservationNode, Project, TraceTreeResponse } from "@ironside/shared/browser";
+import type { ObservationNode, Project, TraceDetailResponse, TraceScore } from "@ironside/shared/browser";
 import { describe, expect, it } from "vitest";
 import { ActiveProjectProvider } from "../src/lib/projects.js";
-import { TraceRecordView } from "../src/screens/trace.js";
+import { scoresForObservation } from "../src/lib/trace-scores.js";
+import { ObservationDetail, TraceRecordView } from "../src/screens/trace.js";
 
 function observation(id: string, children: ObservationNode[] = []): ObservationNode {
   return {
@@ -38,7 +39,7 @@ const project: Project = {
   traceQuietPeriodSeconds: null
 };
 
-function trace(): TraceTreeResponse {
+function trace(): TraceDetailResponse {
   return {
     id: "trace_test",
     timestamp: "2026-08-25T00:00:00.000Z",
@@ -52,11 +53,60 @@ function trace(): TraceTreeResponse {
     metadata: {},
     input: null,
     output: null,
-    observations: [observation("parent", [observation("child")]), observation("sibling")]
+    observations: [observation("parent", [observation("child")]), observation("sibling")],
+    scores: []
   };
 }
 
-function render(rubristUrl?: string | null, record: TraceTreeResponse = trace()): string {
+function score(overrides: Partial<TraceScore> & Pick<TraceScore, "id" | "name">): TraceScore {
+  return {
+    observationId: null,
+    dataType: "numeric",
+    value: 1,
+    stringValue: null,
+    source: "api",
+    importSource: null,
+    evaluatorProvider: null,
+    origin: "native",
+    comment: null,
+    timestamp: "2026-08-25T00:00:02.000Z",
+    ...overrides
+  };
+}
+
+const scores: TraceScore[] = [
+  score({ id: "score_trace", name: "helpfulness", value: 0.8333333 }),
+  score({
+    id: "score_child",
+    name: "faithfulness",
+    observationId: "child",
+    value: 0.5,
+    source: "eval",
+    origin: "evaluator",
+    evaluatorProvider: "rubrist",
+    comment: "partial: cites one of two sources"
+  }),
+  score({
+    id: "score_sibling",
+    name: "tone",
+    observationId: "sibling",
+    dataType: "categorical",
+    value: null,
+    stringValue: "friendly",
+    source: "annotation",
+    origin: "manual"
+  }),
+  score({
+    id: "score_gone",
+    name: "imported-quality",
+    observationId: "obs_not_in_tree",
+    source: "eval",
+    importSource: "langfuse",
+    origin: "import"
+  })
+];
+
+function render(rubristUrl?: string | null, record: TraceDetailResponse = trace()): string {
   return renderToStaticMarkup(
     createElement(MemoryRouter, null,
       createElement(ActiveProjectProvider, { project, projects: [project] },
@@ -94,5 +144,59 @@ describe("TraceRecordView", () => {
     );
     expect(html).toContain('target="_blank"');
     expect(html).toContain('rel="noopener noreferrer"');
+  });
+});
+
+describe("trace scores", () => {
+  it("says so when the trace has no scores", () => {
+    const html = render();
+    expect(html).toContain("This trace has no scores.");
+    expect(html).not.toContain('aria-label="Scores"');
+  });
+
+  it("lists every score of the trace with its value, source, target, comment and time", () => {
+    const html = render(null, { ...trace(), scores });
+
+    expect(html).not.toContain("This trace has no scores.");
+    expect(html.match(/<li /g)).toHaveLength(4);
+    // Trace-level score.
+    expect(html).toContain("helpfulness");
+    expect(html).toContain("0.8333");
+    expect(html).toContain(">Native<");
+    expect(html).toContain(">Trace<");
+    // Observation-level scores name their observation; categorical values show their string.
+    expect(html).toContain("faithfulness");
+    expect(html).toContain(">Rubrist<");
+    expect(html).toContain("Observation child · child");
+    expect(html).toContain("partial: cites one of two sources");
+    expect(html).toContain("friendly");
+    expect(html).toContain(">Manual<");
+    expect(html).toContain("Observation sibling · sibling");
+    // A score on an observation missing from the tree still shows, with its raw id.
+    expect(html).toContain("imported-quality");
+    expect(html).toContain("Import · LangFuse");
+    expect(html).toContain("Observation obs_not_in_tree (not in tree)");
+    expect(html.indexOf("helpfulness")).toBeLessThan(html.indexOf("imported-quality"));
+  });
+
+  it("shows only the selected observation's scores in its detail", () => {
+    const child = observation("child");
+    const html = renderToStaticMarkup(
+      createElement(ObservationDetail, { node: child, scores: scoresForObservation(scores, child.id) })
+    );
+
+    expect(html).toContain('aria-label="Scores"');
+    expect(html).toContain("faithfulness");
+    expect(html).toContain("partial: cites one of two sources");
+    expect(html).not.toContain("helpfulness");
+    expect(html).not.toContain("tone");
+    expect(html).not.toContain("imported-quality");
+  });
+
+  it("shows no score list for an observation without scores", () => {
+    const html = renderToStaticMarkup(
+      createElement(ObservationDetail, { node: observation("parent"), scores: scoresForObservation(scores, "parent") })
+    );
+    expect(html).not.toContain('aria-label="Scores"');
   });
 });

@@ -1,6 +1,6 @@
 # Web app v1
 
-Status: implemented. Owner: `apps/web/src/`, `apps/web/vite.config.ts`, `apps/web/nginx.conf`, `apps/api/src/app.ts` (CORS).
+Status: implemented. Owner: `apps/web/src/`, `apps/web/vite.config.ts`, `apps/web/nginx.conf`, `apps/api/src/app.ts` (CORS), `apps/api/src/routes/traces.ts` (trace detail response), `packages/shared/src/query.ts` (`traceDetailResponseSchema`, `scoreOrigin`).
 
 ## Purpose
 
@@ -21,9 +21,24 @@ The browser authenticates only with the HttpOnly owner-session cookie; every API
 Canonical routes are `/projects/:projectId/traces`, `/projects/:projectId/traces/:traceId`, `/projects/:projectId/connections` and `/projects/:projectId/settings`. The sidebar's project switcher navigates to the chosen project's trace explorer, and the top bar's environment selector sets a project-wide `environment` URL filter (`spec/environments-v1.md`).
 
 - **Trace explorer** (`screens/traces.tsx`), backed by `GET /api/v1/projects/:projectId/traces` and `/traces/aggregates`. Filters live in the URL so a filtered view can be shared. Text fields apply on submit (the button or Enter) rather than on every keystroke; selects apply at once. Search, the level, model, latency and cost filters, the per-trace columns and the summary tiles are specified in [`trace-search-v1.md`](./trace-search-v1.md); the summary covers the whole filtered set, not the current page. Pagination uses the API's opaque keyset cursor: the list returns only `nextCursor`, so the screen keeps a stack of visited cursors and "Previous" pops it. Cursors are not written to the URL. With no traces and no filters, the screen shows first-trace onboarding and polls every 3 seconds, up to 40 times, because ingest is queued and a trace appears only after the worker writes it.
-- **Trace detail** (`screens/trace.tsx`), at the deep-linkable `/projects/:projectId/traces/:traceId`. It renders the observation tree with expand/collapse and depth-first keyboard navigation (arrow keys, Home, End), a type badge per observation and its duration (`endTime - startTime`). A resizable detail pane shows the selected observation's, or the trace's, input, output, usage, cost and metadata. String payloads render as readable source, lossless pretty JSON, or bounded sanitized Markdown depending on content, with the exact API value available as raw JSON; structured messages keep their interpreted view ([`markdown-payload-rendering-v1.md`](./markdown-payload-rendering-v1.md)). `ironside://media/<id>` references load through the owner-session media route (`spec/media-v1.md`). When the API has `IRONSIDE_RUBRIST_URL`, `GET /api/v1/viewer-config` returns it and the header shows "Open in Rubrist" ([`evaluator-integration-v1.md`](./evaluator-integration-v1.md#viewer-deep-links)).
+- **Trace detail** (`screens/trace.tsx`), at the deep-linkable `/projects/:projectId/traces/:traceId`, backed by `GET /api/v1/projects/:projectId/traces/:id` ([Trace detail response](#trace-detail-response)). It renders the observation tree with expand/collapse and depth-first keyboard navigation (arrow keys, Home, End), a type badge per observation and its duration (`endTime - startTime`). A resizable detail pane shows the selected observation's, or the trace's, input, output, usage, cost and metadata. String payloads render as readable source, lossless pretty JSON, or bounded sanitized Markdown depending on content, with the exact API value available as raw JSON; structured messages keep their interpreted view ([`markdown-payload-rendering-v1.md`](./markdown-payload-rendering-v1.md)). `ironside://media/<id>` references load through the owner-session media route (`spec/media-v1.md`). With nothing selected, the pane lists all the trace's scores, each with its name, value, source label, comment, time, and whether it belongs to the trace or to an observation (named, with its id; an id missing from the tree is shown as is and marked "not in tree"), or says the trace has no scores. With an observation selected, it lists only that observation's scores, and nothing when it has none. Scores are read-only. When the API has `IRONSIDE_RUBRIST_URL`, `GET /api/v1/viewer-config` returns it and the header shows "Open in Rubrist" ([`evaluator-integration-v1.md`](./evaluator-integration-v1.md#viewer-deep-links)).
 - **Connections** (`screens/connections.tsx`): create Ingest or Integration credentials with optional expiry, reveal the token once, list and revoke credentials, and copy connection snippets.
 - **Configuration** (`screens/settings.tsx`): list the organization's projects and create one (its initial Ingest credential is shown once), show or hide observed environments, edit per-project model prices (`spec/cost-pricing-v1.md`), and sign the owner out. Project quotas have no screen.
+
+## Trace detail response
+
+`GET /api/v1/projects/:projectId/traces/:id` returns `traceDetailResponseSchema`: the trace's fields, its `observations` tree, and `scores`, every score of the trace oldest first. It reads scores with `listScoresForTrace`, which filters by the authorized project id and the trace id, so a score stored under another project never appears, even for a trace with the same id. A trace not in the project is a `404`. The evaluator's trace read (`spec/evaluator-integration-v1.md`) is unchanged and carries no scores.
+
+Each score has `id`, `observationId` (null for a trace-level score), `name`, `dataType`, `value` (null for categorical scores), `stringValue`, the stored `source` (`api`, `eval` or `annotation`), `importSource` (`langfuse`, `langsmith` or null), `evaluatorProvider`, `origin`, `comment` and `timestamp`. Storage has no single "where from" field, so `origin` is derived in this order:
+
+| `origin` | When | Viewer label |
+| --- | --- | --- |
+| `import` | `import_source` is set | Import · LangFuse / Import · LangSmith |
+| `evaluator` | `source` is `eval` and metadata has `evaluatorProvider`, which `POST /api/v1/evaluator/scores` always sets | Rubrist for provider `rubrist`, else Evaluator · provider |
+| `manual` | `source` is `annotation` | Manual |
+| `native` | anything else (SDK or ingest scores, including LangFuse-compatible `EVAL` scores) | Native |
+
+`evaluatorProvider` is set only when `origin` is `evaluator`. Any ingest client can store `source: eval` with an `evaluatorProvider` metadata key, so the label says how a score was written, not who is authenticated as having written it. Evaluator comments are stored as `assessmentLabel: comment` and are shown as stored.
 
 ## API origin and CORS
 
@@ -37,7 +52,7 @@ The API's CORS middleware (`hono/cors`) allows exactly the origins in `WEB_ORIGI
 
 ## Verified
 
-`apps/web/test` covers the pure logic and server-rendered components: project URL context and shareable filters (`project-context.test.ts`, `trace-filters.test.ts`), tree keyboard navigation (`trace-tree-nav.test.ts`), the split layout (`trace-layout.test.ts`), the trace record view and its Rubrist link (`trace-record-view.test.ts`), payload and Markdown rendering, connection snippets, and the owner setup screen. On the API side, `apps/api/test/contract.test.ts` checks that the trace list, tree and aggregates responses parse with the schemas the web app uses, including observation nesting, and `apps/api/test/projects.test.ts` covers the owner-session boundary: `401` without a session, the same `404` for foreign and unknown projects, removed flat routes, rejected cross-site mutations, and `viewer-config`.
+`apps/web/test` covers the pure logic and server-rendered components: project URL context and shareable filters (`project-context.test.ts`, `trace-filters.test.ts`), tree keyboard navigation (`trace-tree-nav.test.ts`), the split layout (`trace-layout.test.ts`), the trace record view, its Rubrist link and its score lists for no, trace-level and observation-level scores (`trace-record-view.test.ts`, `trace-scores.test.ts`), payload and Markdown rendering, connection snippets, and the owner setup screen. On the API side, `apps/api/test/contract.test.ts` checks that the trace list, detail and aggregates responses parse with the schemas the web app uses, including observation nesting; `apps/api/test/trace-detail.test.ts` checks the detail route's scores and their origins against ClickHouse, and that another project's score on a trace with the same id never appears; `packages/shared/test/score-origin.test.ts` covers the origin rule; and `apps/api/test/projects.test.ts` covers the owner-session boundary: `401` without a session, the same `404` for foreign and unknown projects, removed flat routes, rejected cross-site mutations, and `viewer-config`.
 
 ## History
 
@@ -46,4 +61,5 @@ The API's CORS middleware (`hono/cors`) allows exactly the origins in `WEB_ORIGI
 - #66 added the project-wide environment selector and observed-environment management (`spec/environments-v1.md`). Media rendering, safe Markdown payload rendering, Rubrist deep links, model prices, and trace search with its summary tiles were added by their own specs.
 - The first design used a separate graphite palette with dark mode as the default. The app now shares Rubrist's paper and ink tokens with its own steel-blue accent, and defaults to light.
 - The M7-01 check verified the wire contract against a live stack but not browser rendering, because no browser tool was available. The trace explorer has since been checked in a real browser as part of the search and filters work.
+- IRO-6 added the trace's scores to the trace detail response and the detail pane. Until then Ironside stored scores but no screen showed them.
 - Still open: no automated full-browser end-to-end suite drives owner setup, project creation, ingestion, filtering and trace navigation in one scenario.

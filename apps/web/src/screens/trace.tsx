@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent } from "react";
 import { Link, useLocation, useParams } from "react-router-dom";
 import { ChevronDown, ChevronRight, ExternalLink } from "lucide-react";
-import type { ObservationNode, TraceTreeResponse } from "@ironside/shared/browser";
+import type { ObservationNode, TraceDetailResponse, TraceScore } from "@ironside/shared/browser";
 import { ApiError, MEDIA_REF_PATTERN, fetchMediaBlob, fetchTraceTree, fetchViewerConfig } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import { rubristTraceLink } from "@/lib/rubrist-link";
@@ -18,13 +18,14 @@ import {
   treeShareFromPointer
 } from "@/lib/trace-layout";
 import { flattenVisibleObservations, traceTreeCommand } from "@/lib/trace-tree-nav";
+import { formatScoreValue, observationNames, scoreSourceLabel, scoresForObservation } from "@/lib/trace-scores";
 import { cn, formatDurationMs, formatTimestamp } from "@/lib/utils";
 import { useActiveProject } from "@/lib/projects";
 
 export function TraceScreen() {
   const { project } = useActiveProject();
   const { id } = useParams<{ id: string }>();
-  const [trace, setTrace] = useState<TraceTreeResponse | null>(null);
+  const [trace, setTrace] = useState<TraceDetailResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [rubristUrl, setRubristUrl] = useState<string | null>(null);
 
@@ -83,7 +84,7 @@ export function TraceRecordView({
   trace,
   rubristUrl = null
 }: {
-  trace: TraceTreeResponse;
+  trace: TraceDetailResponse;
   /** Operator-configured Rubrist web base; null hides the "Open in Rubrist" link. */
   rubristUrl?: string | null;
 }) {
@@ -288,7 +289,11 @@ export function TraceRecordView({
             <CardTitle>{selected ? "Observation" : "Trace"} detail</CardTitle>
           </CardHeader>
           <CardContent className="trace-record-pane-body flex min-w-0 flex-col gap-3">
-            {selected ? <ObservationDetail node={selected} /> : <TraceDetail trace={trace} />}
+            {selected ? (
+              <ObservationDetail node={selected} scores={scoresForObservation(trace.scores, selected.id)} />
+            ) : (
+              <TraceDetail trace={trace} />
+            )}
           </CardContent>
         </Card>
       </div>
@@ -424,7 +429,7 @@ function TypeBadge({ type }: { type: ObservationNode["type"] }) {
   );
 }
 
-function ObservationDetail({ node }: { node: ObservationNode }) {
+export function ObservationDetail({ node, scores }: { node: ObservationNode; scores: TraceScore[] }) {
   return (
     <>
       <DetailRow label="ID" value={node.id} mono />
@@ -432,6 +437,7 @@ function ObservationDetail({ node }: { node: ObservationNode }) {
       <DetailRow label="Start" value={formatTimestamp(node.startTime)} />
       <DetailRow label="End" value={node.endTime ? formatTimestamp(node.endTime) : "—"} />
       <DetailRow label="Model" value={node.model ?? "—"} />
+      {scores.length > 0 ? <ScoreList scores={scores} /> : null}
       {Object.keys(node.usageDetails).length > 0 ? (
         <DetailBlock label="Usage" value={node.usageDetails} />
       ) : null}
@@ -443,7 +449,7 @@ function ObservationDetail({ node }: { node: ObservationNode }) {
   );
 }
 
-function TraceDetail({ trace }: { trace: TraceTreeResponse }) {
+function TraceDetail({ trace }: { trace: TraceDetailResponse }) {
   return (
     <>
       <DetailRow label="Timestamp" value={formatTimestamp(trace.timestamp)} />
@@ -459,11 +465,66 @@ function TraceDetail({ trace }: { trace: TraceTreeResponse }) {
           </div>
         </div>
       ) : null}
+      {trace.scores.length > 0 ? (
+        <ScoreList scores={trace.scores} targetNames={observationNames(trace.observations)} />
+      ) : (
+        <DetailRow label="Scores" value="This trace has no scores." />
+      )}
       {trace.input !== null ? <JsonBlock label="Input" value={trace.input} /> : null}
       {trace.output !== null ? <JsonBlock label="Output" value={trace.output} /> : null}
       {Object.keys(trace.metadata).length > 0 ? <DetailBlock label="Metadata" value={trace.metadata} /> : null}
     </>
   );
+}
+
+/**
+ * A trace's or an observation's scores. With `targetNames` (the trace
+ * view), each score also says whether it belongs to the trace or to which
+ * observation; an id missing from the tree is shown as is.
+ */
+function ScoreList({
+  scores,
+  targetNames
+}: {
+  scores: TraceScore[];
+  targetNames?: ReadonlyMap<string, string | null>;
+}) {
+  return (
+    <div className="flex min-w-0 flex-col gap-0.5">
+      <span className="eyebrow">Scores</span>
+      <ul className="min-w-0 overflow-hidden rounded-sm border border-rule-soft bg-card-2" aria-label="Scores">
+        {scores.map((score) => (
+          <li
+            key={score.id}
+            className="flex min-w-0 flex-col gap-1 border-t border-rule-soft p-2 text-[12.5px] first:border-t-0"
+          >
+            <div className="flex min-w-0 items-baseline gap-2">
+              <span className="min-w-0 truncate font-medium" title={score.name}>
+                {score.name}
+              </span>
+              <span className="ml-auto shrink-0 font-mono text-[12px]">{formatScoreValue(score)}</span>
+            </div>
+            <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 font-mono text-[10.5px] text-ink-3">
+              <Badge className="shrink-0">{scoreSourceLabel(score)}</Badge>
+              {targetNames ? <span className="min-w-0 break-all">{scoreTarget(score, targetNames)}</span> : null}
+              <span className="ml-auto shrink-0">{formatTimestamp(score.timestamp)}</span>
+            </div>
+            {score.comment ? (
+              <p className="min-w-0 whitespace-pre-wrap text-[12px] text-ink-2 [overflow-wrap:anywhere]">
+                {score.comment}
+              </p>
+            ) : null}
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+function scoreTarget(score: TraceScore, names: ReadonlyMap<string, string | null>): string {
+  if (score.observationId === null) return "Trace";
+  if (!names.has(score.observationId)) return `Observation ${score.observationId} (not in tree)`;
+  return `Observation ${names.get(score.observationId) ?? "unnamed"} · ${score.observationId}`;
 }
 
 function DetailRow({ label, value, mono }: { label: string; value: string; mono?: boolean }) {
