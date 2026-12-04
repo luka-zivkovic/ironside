@@ -2,6 +2,8 @@ import { createClickHouseClient } from "@ironside/clickhouse";
 import { runMigrations } from "@ironside/db";
 import { createIngestQueue } from "@ironside/queue";
 import {
+  FEEDBACK_MAX_SCORES_PER_TRACE,
+  FEEDBACK_TRACE_WINDOW_SECONDS,
   createFeedbackToken,
   feedbackSigningKey,
   pendingIngestObjectKey,
@@ -15,7 +17,7 @@ import { ulid } from "ulid";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createApp } from "../src/app.js";
 import { loadConfig } from "../src/config.js";
-import { revokeMachineCredential } from "../src/lib/machine-credentials.js";
+import { __testing, hashMachineCredential, revokeMachineCredential } from "../src/lib/machine-credentials.js";
 import { createTestMachineCredential } from "./helpers/machine-credential.js";
 
 // End-user feedback against the live compose stack: real credentials in
@@ -77,6 +79,11 @@ function postFeedback(body: unknown) {
     headers: { "content-type": "application/json", origin: "https://shop.example" },
     body: JSON.stringify(body)
   });
+}
+
+async function acceptedBatch(res: Response): Promise<IngestBatch> {
+  expect(res.status).toBe(202);
+  return storedBatch(((await res.json()) as { batchId: string }).batchId);
 }
 
 async function storedBatch(batchId: string): Promise<IngestBatch> {
@@ -145,5 +152,60 @@ describe("POST /api/v1/feedback (live stack)", () => {
     });
 
     expect((await postFeedback({ token, name: "thumbs", value: false })).status).toBe(401);
+    // The Redis revocation flag lasts a minute; revoked_at refuses after it.
+    await redis.del(`${__testing.CACHE_PREFIX}${hashMachineCredential(credential.token)}`);
+    expect((await postFeedback({ token, name: "thumbs", value: false })).status).toBe(401);
+  });
+
+  it("refuses the tokens of a credential that has expired", async () => {
+    const credential = await createTestMachineCredential(pool, projectA, "feedback expiring", "ingest");
+    const token = createFeedbackToken({ credentialToken: credential.token, traceId: `trace_${ulid()}` });
+    await acceptedBatch(await postFeedback({ token, name: "thumbs", value: true }));
+
+    await pool.query(
+      `update machine_credentials
+          set created_at = now() - interval '2 hours', expires_at = now() - interval '1 hour'
+        where id = $1`,
+      [credential.id]
+    );
+
+    expect((await postFeedback({ token, name: "thumbs", value: false })).status).toBe(401);
+  });
+
+  it("starts a trace's window in Redis when two first ratings arrive together", async () => {
+    const traceId = `trace_${ulid()}`;
+    const token = createFeedbackToken({ credentialToken: ingestA.token, traceId });
+
+    const responses = await Promise.all([
+      postFeedback({ token, name: "thumbs", value: true }),
+      postFeedback({ token, name: "category", stringValue: "too long" })
+    ]);
+
+    for (const res of responses) await acceptedBatch(res);
+    const key = `feedback:trace:${projectA}:${traceId}`;
+    expect(await redis.scard(key)).toBe(2);
+    const ttl = await redis.ttl(key);
+    expect(ttl).toBeGreaterThan(FEEDBACK_TRACE_WINDOW_SECONDS - 60);
+    expect(ttl).toBeLessThanOrEqual(FEEDBACK_TRACE_WINDOW_SECONDS);
+    await redis.del(key);
+  });
+
+  it("admits exactly one of two new ratings sent together for a trace's last slot", async () => {
+    const traceId = `trace_${ulid()}`;
+    const key = `feedback:trace:${projectA}:${traceId}`;
+    const counted = Array.from({ length: FEEDBACK_MAX_SCORES_PER_TRACE - 1 }, (_, i) => `fb_counted_${i}`);
+    await redis.sadd(key, ...counted);
+    const token = createFeedbackToken({ credentialToken: ingestA.token, traceId });
+
+    const responses = await Promise.all([
+      postFeedback({ token, name: "last_a", value: 1 }),
+      postFeedback({ token, name: "last_b", value: 1 })
+    ]);
+
+    expect(responses.map((res) => res.status).sort()).toEqual([202, 429]);
+    await acceptedBatch(responses.find((res) => res.status === 202)!);
+    expect(await redis.scard(key)).toBe(FEEDBACK_MAX_SCORES_PER_TRACE);
+    expect(await redis.ttl(key)).toBeGreaterThan(0);
+    await redis.del(key);
   });
 });

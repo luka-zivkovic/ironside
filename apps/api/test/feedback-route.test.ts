@@ -43,7 +43,9 @@ class FakeRedis {
     this.strings.set(key, String(next));
     return next;
   }
-  async expire(key: string, seconds: number) {
+  async expire(key: string, seconds: number, mode?: "NX") {
+    if (!this.strings.has(key) && !this.sets.has(key)) return 0;
+    if (mode === "NX" && this.ttls.has(key)) return 0;
     this.ttls.set(key, seconds);
     return 1;
   }
@@ -58,7 +60,29 @@ class FakeRedis {
     return this.sets.get(key)?.size ?? 0;
   }
   async srem(key: string, member: string) {
-    return this.sets.get(key)?.delete(member) ? 1 : 0;
+    const set = this.sets.get(key);
+    if (!set?.delete(member)) return 0;
+    if (set.size === 0) {
+      this.sets.delete(key);
+      this.ttls.delete(key);
+    }
+    return 1;
+  }
+  // MULTI/EXEC: no other client's command runs between the queued ones. Each
+  // fake command does its work before its first await, so starting them all
+  // in one synchronous pass gives the same guarantee.
+  multi() {
+    const queued: (() => Promise<unknown>)[] = [];
+    const transaction = {
+      sadd: (key: string, member: string) => (queued.push(() => this.sadd(key, member)), transaction),
+      expire: (key: string, seconds: number, mode?: "NX") => (queued.push(() => this.expire(key, seconds, mode)), transaction),
+      scard: (key: string) => (queued.push(() => this.scard(key)), transaction),
+      exec: async () => {
+        const started = queued.map((run) => run());
+        return (await Promise.all(started)).map((result) => [null, result]);
+      }
+    };
+    return transaction;
   }
 }
 
@@ -69,7 +93,8 @@ function setup(options: { credentials: FakeCredential[]; rateLimit?: number }) {
   const pool = {
     async query(sql: string, params: unknown[] = []) {
       if (sql.includes("from machine_credentials")) {
-        // Mirrors findFeedbackSigner's where clause.
+        // Stands in for findFeedbackSigner's query. Its where clause (revoked,
+        // expired, no ingest) is checked against Postgres in feedback.test.ts.
         const rows = options.credentials
           .filter((c) => c.token.slice(0, 16) === params[0] && !c.revoked && c.capabilities.includes("ingest"))
           .map((c) => ({ id: c.id, project_id: c.projectId, token_hash: feedbackSigningKey(c.token) }));
@@ -194,7 +219,7 @@ describe("POST /api/v1/feedback", () => {
     expect(queued).toHaveLength(0);
   });
 
-  it("refuses revoked, revocation-pending, ingest-less, expired and unknown signers", async () => {
+  it("refuses revoked, revocation-pending, ingest-less and unknown signers, and expired tokens", async () => {
     const revoked = { ...projectA, id: "cred_revoked", token: credentialToken("c"), revoked: true };
     const pending = { ...projectA, id: "cred_pending", token: credentialToken("d") };
     const integration = { ...projectA, id: "cred_int", token: credentialToken("e"), capabilities: ["traces:read", "scores:write"] };
@@ -239,6 +264,44 @@ describe("POST /api/v1/feedback", () => {
 
     const other = createFeedbackToken({ credentialToken: projectA.token, traceId: "quiet_trace" });
     expect((await post({ token: other, name: "thumbs", value: true })).status).toBe(202);
+  });
+
+  it("starts the trace's 24-hour window when two first ratings arrive together", async () => {
+    const { post, redis } = setup({ credentials: [projectA] });
+    const token = createFeedbackToken({ credentialToken: projectA.token, traceId: "new_trace" });
+
+    const responses = await Promise.all([
+      post({ token, name: "thumbs", value: true }),
+      post({ token, name: "category", stringValue: "too long" })
+    ]);
+
+    expect(responses.map((res) => res.status)).toEqual([202, 202]);
+    expect(redis.sets.get("feedback:trace:proj_a:new_trace")?.size).toBe(2);
+    expect(redis.ttls.get("feedback:trace:proj_a:new_trace")).toBe(24 * 60 * 60);
+  });
+
+  it("admits exactly one of two new ratings sent together for the trace's last slot", async () => {
+    const { post, redis } = setup({ credentials: [projectA] });
+    const token = createFeedbackToken({ credentialToken: projectA.token, traceId: "busy_trace" });
+    for (let i = 0; i < FEEDBACK_MAX_SCORES_PER_TRACE - 1; i++) {
+      expect((await post({ token, name: `n${i}`, value: i })).status).toBe(202);
+    }
+
+    const responses = await Promise.all([post({ token, name: "last_a", value: 1 }), post({ token, name: "last_b", value: 1 })]);
+
+    expect(responses.map((res) => res.status).sort()).toEqual([202, 429]);
+    expect(redis.sets.get("feedback:trace:proj_a:busy_trace")?.size).toBe(FEEDBACK_MAX_SCORES_PER_TRACE);
+  });
+
+  it("gives a trace's set its window on the next rating when it has none, a resend included", async () => {
+    const { post, redis } = setup({ credentials: [projectA] });
+    const token = createFeedbackToken({ credentialToken: projectA.token, traceId: "trace_1" });
+    expect((await post({ token, name: "thumbs", value: true })).status).toBe(202);
+    // As a request that failed between its add and its expiry would leave it.
+    redis.ttls.delete("feedback:trace:proj_a:trace_1");
+
+    expect((await post({ token, name: "thumbs", value: false })).status).toBe(202);
+    expect(redis.ttls.get("feedback:trace:proj_a:trace_1")).toBe(24 * 60 * 60);
   });
 
   it("limits each project per minute under its own scope, after the token check", async () => {

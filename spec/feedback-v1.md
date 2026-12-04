@@ -11,7 +11,7 @@ An app's own users rate a trace (thumbs, a number or a category) and may comment
 1. **Browser, with a feedback token.** The app's server calls the SDK's `feedbackToken({ traceId })` and hands the token to its page. The page posts the rating to `POST /api/v1/feedback`, with no `Authorization` header and no cookie.
 2. **Server relay.** The app's server receives the rating itself and calls the SDK's `feedback({ traceId, ... })`. That sends a `score-upsert` with `source: feedback` through `POST /api/v1/ingest` with the server's Ingest credential, as `trace.score()` does. The browser limits below do not apply: the relay is trusted like any other ingest write and uses the ingest budget.
 
-Any native ingest client may also write `source: feedback` directly. The source is a label, not an authorization, and the viewer shows such a score as Feedback too. LangFuse-compatible writes (`/api/public/ingestion`, `/api/public/scores`) store `source: api` as before (`spec/langfuse-fetch-v1.md`, `spec/langfuse-compat-v1.md`).
+Any native ingest client may also write `source: feedback` directly. The source is a label, not an authorization, and the viewer shows such a score as Feedback too. LangFuse-compatible writes (`/api/public/ingestion`, `/api/public/scores`) store `source: api` as before (`spec/langfuse-fetch-v1.md`, `spec/langfuse-compat-v1.md`). LangFuse-compatible reads return feedback as `source: API`, LangFuse's own source for user feedback, so a LangFuse reader cannot tell a browser's feedback from a score the app's server wrote. Ironside's own reads and the viewer keep `feedback`.
 
 ## Feedback token
 
@@ -59,14 +59,14 @@ The stored score is:
 - `id`: `fb_` and the first 32 hex characters of the SHA-256 of `jti`, a NUL byte, and `name`. Resending the same name with the same token replaces the score, so a user who changes a thumbs up to a thumbs down leaves one score.
 - `traceId` and `observationId` from the token.
 - `dataType`: `numeric` for a number, `boolean` for a boolean (stored as `value` 1 or 0 with `stringValue` `true` or `false`), and `categorical` for `stringValue`.
-- `source: feedback`, the `comment` if given, `metadata: {}`, and the receive time as `timestamp`. A resend replaces the earlier score only within the same UTC day, because the `scores` table orders rows by the timestamp's date.
+- `source: feedback`, the `comment` if given, `metadata: {}`, and the receive time as `timestamp`. A resend on a later day replaces the earlier score too: the ingest worker deletes the stored row under the old day (`spec/trace-envelope-v1.md`, "Upsert semantics"). On a ClickHouse server whose timezone is not UTC, such a resend can leave both rows.
 
 The API writes the score as a one-event native batch through `persistAndEnqueueIngestBatch`, like `/api/v1/ingest` (`spec/ingest-recovery-v1.md`), and returns `202 {"id":"fb_...","batchId":"..."}`.
 
 ### Limits
 
 - **Per project**: the fixed-window rate limiter (`spec/rate-limiting-quotas-retention-v1.md`) with scope `feedback`. The limit is the project's `rate_limit_per_minute`, or the platform default, per minute, counted apart from ingest so that browsers cannot use up a project's ingest budget. Over it is `429` with `Retry-After`.
-- **Per trace**: at most 20 distinct feedback score ids per trace in a 24-hour window, which starts with the trace's first browser feedback. A resend of an id already counted does not count again. Over it is `429 {"error":"feedback limit reached for this trace"}`. The counter is the Redis set `feedback:trace:<projectId>:<traceId>`.
+- **Per trace**: at most 20 distinct feedback score ids per trace in a 24-hour window, which starts with the trace's first browser feedback. A resend of an id already counted does not count again. Over it is `429 {"error":"feedback limit reached for this trace"}`. The counter is the Redis set `feedback:trace:<projectId>:<traceId>`. Each request adds its id, sets the set's expiry if it has none (`EXPIRE NX`, which needs Redis 7, as every shipped Compose file runs), and counts the set in one `MULTI`, so ratings sent at the same moment are each counted once, exactly the free slots are filled, and the window always ends: a set left without an expiry gets one on the trace's next feedback, and an expiry once set is never pushed out. An id over the cap is then removed again. If that removal fails, the request fails and a retry of the same id is let through, one over the cap.
 
 Token checks come before both limits, so an invalid token never spends a project's budget.
 
@@ -96,8 +96,8 @@ Only `/api/v1/feedback` has a public CORS policy: any origin, no credentials, me
 
 - `packages/shared/test/feedback.test.ts`: token signing against a fixed vector, format, expiry, lifetime and claim checks, the request schema, the score id, and the score built from a request.
 - `packages/sdk/test/feedback.test.ts`: the SDK's token matches the same fixed vector, lifetime and key checks, `sendFeedback`, and the relay's `score-upsert`.
-- `apps/api/test/feedback-route.test.ts` (no services; fake Postgres, Redis, storage and queue): `202` and the stored batch, project binding, a forged signature, a revoked or `ingest`-less credential, expired tokens, unknown body keys, the per-trace and per-project limits, and CORS.
-- `apps/api/test/feedback.test.ts` (Postgres, Redis, MinIO): the same project binding and refusals against real credentials, and that revocation stops tokens.
+- `apps/api/test/feedback-route.test.ts` (no services; fake Postgres, Redis, storage and queue): `202` and the stored batch, project binding, a forged signature, a revocation-pending credential, expired tokens, unknown body keys, the per-trace and per-project limits, ratings sent at the same moment (the window's expiry is set, and exactly one of two takes the last slot), a set without an expiry getting one, and CORS. Its fake Postgres does not run the signer query.
+- `apps/api/test/feedback.test.ts` (Postgres, Redis, MinIO): the same project binding and refusals against real credentials; that revocation stops tokens, also once the Redis revocation flag is gone; that an expired credential's tokens are refused; and the per-trace window and last slot under ratings sent at the same moment, against real Redis.
 - `packages/shared/test/score-origin.test.ts`, `apps/web/test/trace-scores.test.ts` and `apps/web/test/trace-record-view.test.ts`: the `feedback` origin and the viewer's Feedback group.
 
 ## History

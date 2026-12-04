@@ -67,14 +67,30 @@ function feedbackTokenAuth(deps: FeedbackDeps): MiddlewareHandler<FeedbackEnv> {
 /**
  * Admits a score id to the trace's set of browser feedback. A resend of an
  * id already in the set is free; a new id past the cap is taken back out.
- * The window starts with the set, as the rate limiter's does.
+ *
+ * The add, the expiry and the count run in one MULTI, so concurrent requests
+ * each count the set as it stands after their own add, and every request sets
+ * the window's expiry when the set has none (EXPIRE NX, Redis 7). The window
+ * starts with the set's first id and is never pushed out, and a set left
+ * without an expiry by a failed request gets one on the next request. Only
+ * the take-back is a step of its own: if it fails, the request errors and a
+ * retry of that id finds it counted and goes through, one over the cap.
  */
 async function admitToTrace(redis: Redis, projectId: string, traceId: string, scoreId: string): Promise<boolean> {
   const key = `${TRACE_LIMIT_PREFIX}${projectId}:${traceId}`;
-  if ((await redis.sadd(key, scoreId)) === 0) return true;
-  const size = await redis.scard(key);
-  if (size === 1) await redis.expire(key, FEEDBACK_TRACE_WINDOW_SECONDS);
-  if (size <= FEEDBACK_MAX_SCORES_PER_TRACE) return true;
+  const results = await redis
+    .multi()
+    .sadd(key, scoreId)
+    .expire(key, FEEDBACK_TRACE_WINDOW_SECONDS, "NX")
+    .scard(key)
+    .exec();
+  if (!results) throw new Error("feedback trace limit transaction was aborted");
+  for (const [error] of results) {
+    if (error) throw error;
+  }
+  const added = results[0]?.[1];
+  const size = Number(results[2]?.[1]);
+  if (added === 0 || size <= FEEDBACK_MAX_SCORES_PER_TRACE) return true;
   await redis.srem(key, scoreId);
   return false;
 }
