@@ -8,7 +8,7 @@ const IMPORT_LABELS: ReadonlyMap<string, string> = new Map([
 ]);
 const EVALUATOR_LABELS: ReadonlyMap<string, string> = new Map([["rubrist", "Rubrist"]]);
 
-/** Human label for where a score came from: Native, Manual, Import · LangFuse, Rubrist, … */
+/** Human label for where a score came from: Native, Manual, Feedback, Import · LangFuse, Rubrist, … */
 export function scoreSourceLabel(score: TraceScore): string {
   switch (score.origin) {
     case "import": {
@@ -21,6 +21,8 @@ export function scoreSourceLabel(score: TraceScore): string {
     }
     case "manual":
       return "Manual";
+    case "feedback":
+      return "Feedback";
     case "native":
       return "Native";
   }
@@ -45,6 +47,14 @@ export function formatScoreValue(score: TraceScore): string {
 function formatNumber(value: number): string {
   if (Number.isInteger(value)) return String(value);
   return String(Number(Math.abs(value) < 1 ? value.toPrecision(4) : value.toFixed(4)));
+}
+
+/** End-user feedback, which the viewer lists apart, and every other score, each in its original order. */
+export function splitFeedback(scores: readonly TraceScore[]): { feedback: TraceScore[]; other: TraceScore[] } {
+  const feedback: TraceScore[] = [];
+  const other: TraceScore[] = [];
+  for (const score of scores) (score.origin === "feedback" ? feedback : other).push(score);
+  return { feedback, other };
 }
 
 export function scoresForObservation(scores: readonly TraceScore[], observationId: string): TraceScore[] {

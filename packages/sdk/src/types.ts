@@ -26,7 +26,7 @@ interface ScoreOptionsBase {
   /** Attaches the score to a specific observation instead of the trace as a whole. */
   observationId?: string;
   name: string;
-  source?: "api" | "eval" | "annotation";
+  source?: "api" | "eval" | "annotation" | "feedback";
   comment?: string;
   metadata?: Record<string, string>;
 }
@@ -41,6 +41,25 @@ interface ScoreOptionsBase {
 export type ScoreOptions =
   | (ScoreOptionsBase & { value: number; stringValue?: undefined })
   | (ScoreOptionsBase & { stringValue: string; value?: undefined });
+
+interface FeedbackOptionsBase {
+  /** Defaults to a new id; reuse one to replace an earlier rating. */
+  id?: string;
+  traceId: string;
+  observationId?: string;
+  name: string;
+  comment?: string;
+  metadata?: Record<string, string>;
+}
+
+/**
+ * End-user feedback relayed by the app's server: thumbs (`value: true`), a
+ * number, or a category (`stringValue`). Stored as a score with source
+ * `feedback`.
+ */
+export type FeedbackOptions =
+  | (FeedbackOptionsBase & { value: number | boolean; stringValue?: undefined })
+  | (FeedbackOptionsBase & { stringValue: string; value?: undefined });
 
 export interface StartSpanOptions {
   id?: string;

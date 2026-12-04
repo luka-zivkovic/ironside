@@ -98,7 +98,9 @@ export type Observation = z.infer<typeof observationSchema>;
 export const scoreDataTypeSchema = z.enum(["numeric", "categorical", "boolean"]);
 export type ScoreDataType = z.infer<typeof scoreDataTypeSchema>;
 
-export const scoreSourceSchema = z.enum(["api", "eval", "annotation"]);
+// `feedback` is end-user feedback (spec/feedback-v1.md): the browser route sets it, and
+// any native ingest client may, since the source is a label, not an authorization.
+export const scoreSourceSchema = z.enum(["api", "eval", "annotation", "feedback"]);
 export type ScoreSource = z.infer<typeof scoreSourceSchema>;
 
 // Split into a plain object schema + a refined wrapper so consumers that

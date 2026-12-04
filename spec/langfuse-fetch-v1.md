@@ -35,7 +35,7 @@ LangFuse's detail endpoint: the trace fields plus `observations[]` and `scores[]
 
 ## Response fields
 
-- Observation `type` and `level`, and score `dataType` and `source`, are uppercase (`GENERATION`, `DEFAULT`, `NUMERIC`, `API`), as on LangFuse's wire. Ironside's importer lowercases them again.
+- Observation `type` and `level`, and score `dataType` and `source`, are uppercase (`GENERATION`, `DEFAULT`, `NUMERIC`, `API`), as on LangFuse's wire. Ironside's importer lowercases them again. End-user feedback (`source: feedback`, `spec/feedback-v1.md`) reads as `API`, because LangFuse has no feedback source and records its own user feedback as API scores.
 - A trace item always has `id`, `timestamp`, `tags` and `metadata`; `name`, `userId`, `sessionId`, `environment`, `release`, `version`, `input` and `output` appear only when set.
 - An observation item always has `id`, `traceId`, `type`, `startTime`, `level`, `modelParameters`, `usageDetails`, `costDetails` and `metadata`; `parentObservationId`, `name`, `endTime`, `completionStartTime`, `statusMessage`, `model`, `input` and `output` appear only when set.
 - A score item always has `id`, `traceId`, `name`, `dataType`, `source`, `timestamp` and `metadata`; `observationId`, `value`, `stringValue` and `comment` appear only when set.

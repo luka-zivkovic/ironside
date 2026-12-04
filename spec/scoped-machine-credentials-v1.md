@@ -29,6 +29,8 @@ The initial presets expand to these frozen snapshots:
 
 Native and LangFuse ingestion envelopes can contain inline score events. An Ingest credential may submit those events as part of an ingest batch because rejecting individual event kinds would break the SDK and LangFuse batching contracts. It cannot call the standalone `/api/public/scores` route. Integrations that only read traces and write evaluator results use the Integration preset.
 
+An `ingest` credential can also sign feedback tokens offline for `POST /api/v1/feedback`, which takes no machine credential itself. The token is signed with the credential's stored hash, names its `token_prefix`, and stops working when the credential is revoked or expires (`spec/feedback-v1.md`). No capability was added for it, because `ingest` can already write any score.
+
 Every owner, tenancy, quota, destination, import-source, failure-diagnostic, raw-event, native trace-view, credential-management, and media-read route remains physically outside machine authorization. Machine tokens never establish an owner session and cannot select a project in the URL; the resolved token selects exactly one project.
 
 ## Credential lifecycle

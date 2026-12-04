@@ -1,6 +1,6 @@
 # `ironside`
 
-The official Node.js/TypeScript client for sending LLM traces directly to Ironside. It provides automatic OpenAI and Anthropic instrumentation, manual trace/span/generation handles, media uploads, and score recording.
+The official Node.js/TypeScript client for sending LLM traces directly to Ironside. It provides automatic OpenAI and Anthropic instrumentation, manual trace/span/generation handles, media uploads, score recording, and end-user feedback.
 
 Requires Node.js 20 or newer. The package is ESM-only.
 
@@ -98,6 +98,42 @@ A batch that fails with a network error, `408`, `429`, or a `5xx` response is re
 Both timeouts accept `Infinity` to wait indefinitely. A pending retry keeps the Node.js process alive the same way an in-flight request does. In serverless functions, set `flushTimeoutMs` and `shutdownTimeoutMs` below the platform's function timeout. An `onError` handler that throws or returns a rejected promise is ignored rather than stopping delivery.
 
 `recordGenerateTextResult()` is available for results returned by the Vercel AI SDK. `uploadMedia()` stores binary content separately and returns an `ironside://media/...` reference suitable for trace input or output.
+
+## End-user feedback
+
+Your app's users can rate a trace with thumbs, a number or a category, and comment on it. Ironside stores each rating as a score with source `feedback` and shows it in its own Feedback group on the trace page. Never send the API key to a browser. Instead, your server signs a short-lived token for one trace, and the page sends the rating with that token:
+
+```ts
+// On your server, while rendering the answer. Signing is offline; no request is made.
+const trace = ironside.trace({ name: "answer-question" });
+const feedbackToken = await ironside.feedbackToken({
+  traceId: trace.id,
+  expiresInSeconds: 3600 // default 1 hour, at most 24 hours
+});
+```
+
+```ts
+// In the browser.
+import { sendFeedback } from "ironside";
+
+await sendFeedback({
+  host: "https://ironside.example.com",
+  token: feedbackToken,
+  name: "thumbs",
+  value: true, // or a number, or stringValue: "off-topic"
+  comment: "Exactly what I needed"
+});
+```
+
+The token fixes the trace, an optional `observationId`, and the project of the credential that signed it, so a page cannot send feedback anywhere else. Only an Ingest credential (`ironside_sc_...`) can sign one. Revoking that credential stops its tokens at once. Sending the same `name` again with the same token replaces the earlier rating. Ironside accepts at most 20 ratings per trace in 24 hours, and `sendFeedback()` throws on `401` (an invalid or expired token) and `429` (over a limit).
+
+If your server receives the rating itself, relay it with the client instead:
+
+```ts
+ironside.feedback({ traceId, name: "rating", value: 4, comment: "Good, but slow" });
+```
+
+The relay goes through the ingest API with your credential, like `score()`. See [`spec/feedback-v1.md`](https://github.com/luka-zivkovic/ironside/blob/main/spec/feedback-v1.md) for the token format and limits.
 
 ## Choosing an integration
 

@@ -32,6 +32,11 @@ Machine credentials remain key-implicit and cannot choose a project:
 - `POST /v1/otel/traces`
 - `/api/public/*` LangFuse-compatible reads, ingestion, and score writes
 
+End-user feedback, `POST /api/v1/feedback`, takes neither principal. Its
+project comes from the Ingest credential that signed its feedback token, and
+its trace from the token; the body can name neither
+(`spec/feedback-v1.md`).
+
 There are no flat, project-implicit native query or management routes.
 Supplying a Bearer key to a nested session route returns 401 before project
 lookup. Owner mutations additionally require an exact configured browser

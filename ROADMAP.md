@@ -20,6 +20,8 @@ below are complete.
 - Owner sessions and least-privilege, project-scoped machine credentials.
 - Node.js instrumentation through the `ironside` package, including OpenAI and
   Anthropic wrappers plus manual trace, span, generation, and score APIs.
+- End-user feedback (ratings and comments) from browsers through short-lived,
+  trace-bound feedback tokens, or relayed by the app's server.
 - Pull-based LangFuse and LangSmith history importers with resumable
   checkpoints.
 - Scheduled S3-compatible exports, OTLP forwarding, and signed webhooks.
@@ -48,8 +50,6 @@ below are complete.
 - Replay jobs that re-enqueue selected immutable raw batches through the
   normal processing pipeline.
 - Broader SDK coverage.
-- End-user feedback capture for ratings, comments, and other trace-linked
-  scores.
 - Additional export formats and operational controls in the web interface.
 - More interoperability fixtures for OpenTelemetry semantic conventions and
   migration sources.

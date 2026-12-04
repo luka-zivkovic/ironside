@@ -120,7 +120,10 @@ function scoreItem(row: ScoreRow) {
     traceId: row.trace_id,
     name: row.name,
     dataType: row.data_type.toUpperCase(),
-    source: row.source.toUpperCase(),
+    // LangFuse's score sources are API, EVAL and ANNOTATION, and LangFuse
+    // records its own user feedback as API scores, so end-user feedback
+    // (spec/feedback-v1.md) reads as API rather than an unknown FEEDBACK.
+    source: row.source === "feedback" ? "API" : row.source.toUpperCase(),
     timestamp: row.timestamp,
     metadata: row.metadata,
     ...(row.observation_id !== null && { observationId: row.observation_id }),
