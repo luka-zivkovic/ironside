@@ -592,6 +592,169 @@ describe("mapOtlpTraceRequest", () => {
     expect(root?.model).toBeUndefined();
   });
 
+  describe("agent and tool attributes (semantic-conventions-genai v0.1.0)", () => {
+    function mapChild(childAttrs: object[]) {
+      const request = otlpExportTraceServiceRequestSchema.parse(otlpRequest({ childAttrs }));
+      return mapOtlpTraceRequest("proj_x", request).observations.find((o) => o.id === "a1b2c3d4e5f60718");
+    }
+    const stringArray = (...values: string[]) => ({
+      arrayValue: { values: values.map((stringValue) => ({ stringValue })) }
+    });
+
+    it("keeps a chat span's response id and finish reasons in metadata, the reasons as a JSON string array", () => {
+      expect(
+        mapChild([
+          { key: "gen_ai.operation.name", value: { stringValue: "chat" } },
+          { key: "gen_ai.request.model", value: { stringValue: "gpt-4o" } },
+          { key: "gen_ai.response.id", value: { stringValue: "chatcmpl-123" } },
+          { key: "gen_ai.response.finish_reasons", value: stringArray("stop", "length") }
+        ])
+      ).toEqual({
+        id: "a1b2c3d4e5f60718",
+        traceId: "5b8efff798038103d269b633813fc60",
+        projectId: "proj_x",
+        parentObservationId: "eee19b7ec3c1b174",
+        type: "generation",
+        name: "chat gpt-4o",
+        startTime: "2023-11-14T22:13:20.200Z",
+        endTime: "2023-11-14T22:13:21.400Z",
+        level: "default",
+        model: "gpt-4o",
+        metadata: {
+          "gen_ai.operation.name": "chat",
+          "gen_ai.request.model": "gpt-4o",
+          "gen_ai.response.id": "chatcmpl-123",
+          "gen_ai.response.finish_reasons": '["stop","length"]'
+        }
+      });
+    });
+
+    it("maps an execute_tool span to type=span with its tool name and call id in metadata", () => {
+      const tool = mapChild([
+        { key: "gen_ai.operation.name", value: { stringValue: "execute_tool" } },
+        { key: "gen_ai.tool.name", value: { stringValue: "Flights" } },
+        { key: "gen_ai.tool.call.id", value: { stringValue: "call_mszuSIzqtI65i1wAUOE8w5H4" } }
+      ]);
+      expect(tool?.type).toBe("span");
+      expect(tool?.model).toBeUndefined();
+      expect(tool?.metadata).toEqual({
+        "gen_ai.operation.name": "execute_tool",
+        "gen_ai.tool.name": "Flights",
+        "gen_ai.tool.call.id": "call_mszuSIzqtI65i1wAUOE8w5H4"
+      });
+
+      // A tool execution is never a model call, even when the span names a model.
+      expect(
+        mapChild([
+          { key: "gen_ai.operation.name", value: { stringValue: "execute_tool" } },
+          { key: "gen_ai.request.model", value: { stringValue: "gpt-4o" } }
+        ])?.type
+      ).toBe("span");
+    });
+
+    it("maps an invoke_agent span to type=span with its agent name in metadata, unless it names a model", () => {
+      const agent = mapChild([
+        { key: "gen_ai.operation.name", value: { stringValue: "invoke_agent" } },
+        { key: "gen_ai.agent.name", value: { stringValue: "Math Tutor" } }
+      ]);
+      expect(agent?.type).toBe("span");
+      expect(agent?.metadata).toEqual({
+        "gen_ai.operation.name": "invoke_agent",
+        "gen_ai.agent.name": "Math Tutor"
+      });
+
+      const created = mapChild([{ key: "gen_ai.operation.name", value: { stringValue: "create_agent" } }]);
+      expect(created?.type).toBe("span");
+
+      const withModel = mapChild([
+        { key: "gen_ai.operation.name", value: { stringValue: "invoke_agent" } },
+        { key: "gen_ai.agent.name", value: { stringValue: "Math Tutor" } },
+        { key: "gen_ai.request.model", value: { stringValue: "gpt-4o" } }
+      ]);
+      expect(withModel?.type).toBe("generation");
+      expect(withModel?.model).toBe("gpt-4o");
+      expect(withModel?.metadata["gen_ai.agent.name"]).toBe("Math Tutor");
+    });
+
+    it("maps spans without these attributes exactly as before", () => {
+      const request = otlpExportTraceServiceRequestSchema.parse(otlpRequest());
+      expect(mapOtlpTraceRequest("proj_x", request).observations).toEqual([
+        {
+          id: "eee19b7ec3c1b174",
+          traceId: "5b8efff798038103d269b633813fc60",
+          projectId: "proj_x",
+          type: "span",
+          name: "handle-checkout",
+          startTime: "2023-11-14T22:13:20.000Z",
+          endTime: "2023-11-14T22:13:21.500Z",
+          level: "default",
+          metadata: {}
+        },
+        {
+          id: "a1b2c3d4e5f60718",
+          traceId: "5b8efff798038103d269b633813fc60",
+          projectId: "proj_x",
+          parentObservationId: "eee19b7ec3c1b174",
+          type: "generation",
+          name: "chat gpt-4o",
+          startTime: "2023-11-14T22:13:20.200Z",
+          endTime: "2023-11-14T22:13:21.400Z",
+          level: "default",
+          model: "gpt-4o",
+          usageDetails: { input_tokens: 120, output_tokens: 340 },
+          metadata: {
+            "gen_ai.operation.name": "chat",
+            "gen_ai.provider.name": "openai",
+            "gen_ai.request.model": "gpt-4o",
+            "gen_ai.usage.input_tokens": "120",
+            "gen_ai.usage.output_tokens": "340"
+          }
+        }
+      ]);
+
+      // Any other operation name, with or without a model, is still a generation.
+      for (const operation of ["chat", "embeddings", "invoke_workflow"]) {
+        expect(
+          mapChild([{ key: "gen_ai.operation.name", value: { stringValue: operation } }])?.type,
+          operation
+        ).toBe("generation");
+      }
+    });
+
+    it("keeps a wrong-typed value in metadata in the generic form, as for any attribute", () => {
+      const observation = mapChild([
+        { key: "gen_ai.operation.name", value: { intValue: "7" } },
+        { key: "gen_ai.tool.name", value: { intValue: "5" } },
+        { key: "gen_ai.tool.call.id", value: { boolValue: true } },
+        { key: "gen_ai.agent.name", value: { doubleValue: 1.5 } },
+        { key: "gen_ai.response.id", value: { arrayValue: { values: [{ stringValue: "chatcmpl-123" }] } } },
+        { key: "gen_ai.response.finish_reasons", value: { stringValue: "stop" } }
+      ]);
+      // A non-string operation name is not read as a tool or agent operation.
+      expect(observation?.type).toBe("generation");
+      expect(observation?.metadata).toEqual({
+        "gen_ai.operation.name": "7",
+        "gen_ai.tool.name": "5",
+        "gen_ai.tool.call.id": "true",
+        "gen_ai.agent.name": "1.5",
+        "gen_ai.response.id": '{"arrayValue":{"values":[{"stringValue":"chatcmpl-123"}]}}',
+        "gen_ai.response.finish_reasons": "stop"
+      });
+
+      const mixed = { arrayValue: { values: [{ stringValue: "stop" }, { intValue: "1" }] } };
+      expect(
+        mapChild([{ key: "gen_ai.response.finish_reasons", value: mixed }])?.metadata[
+          "gen_ai.response.finish_reasons"
+        ]
+      ).toBe(JSON.stringify(mixed));
+      expect(
+        mapChild([{ key: "gen_ai.response.finish_reasons", value: { arrayValue: {} } }])?.metadata[
+          "gen_ai.response.finish_reasons"
+        ]
+      ).toBe("[]");
+    });
+  });
+
   it("marks a span with STATUS_CODE_ERROR (2) as level=error", () => {
     const raw = otlpRequest();
     (raw.resourceSpans[0]!.scopeSpans[0]!.spans[0] as { status: { code: number } }).status = {
