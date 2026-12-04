@@ -710,6 +710,8 @@ export interface ScoreRow {
   value: number | null;
   string_value: string | null;
   source: string;
+  /** langfuse or langsmith for a pulled score, otherwise null. */
+  import_source: string | null;
   comment: string | null;
   timestamp: string;
   metadata: Record<string, string>;
@@ -726,7 +728,7 @@ export async function listScoresForTrace(
     // no map-cast needed here, unlike usage/cost Maps elsewhere.
     query: `
       select id, trace_id, observation_id, name, data_type, value, string_value,
-             source, comment, timestamp, metadata
+             source, import_source, comment, timestamp, metadata
       from scores final
       where project_id = {projectId:String} and trace_id = {traceId:String}
       order by timestamp asc, id asc
@@ -1153,7 +1155,7 @@ export async function listScoresForTraces(
   const result = await client.query({
     query: `
       select id, trace_id, observation_id, name, data_type, value, string_value,
-             source, comment, timestamp, metadata
+             source, import_source, comment, timestamp, metadata
       from scores final
       where project_id = {projectId:String} and trace_id in {traceIds:Array(String)}
       order by trace_id asc, timestamp asc, id asc
