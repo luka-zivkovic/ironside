@@ -383,8 +383,12 @@ domain, Service uuid, version, and the value of `SERVICE_HEX_64_ENCRYPTION`,
 which is the instance's `IRONSIDE_ENCRYPTION_SECRET`. Postgres holds
 destination and import-source credentials encrypted with it. A restore
 without the same secret leaves them unreadable, and each must be entered
-again. The provider account, the bucket and the keys are in the operator's
-recovery record, not in this repository.
+again. After a [break-in recovery](#recover-from-a-break-in), also record
+that the domain has CAA records naming the proxy's ACME account, and who
+holds the domain's DNS: a restore onto another server has to change them
+([Restore an instance](#restore-an-instance), step 1). The provider
+account, the bucket and the keys are in the operator's recovery record, not
+in this repository.
 
 ### Set up each server
 
@@ -575,8 +579,19 @@ echo "restored $COPY into $UUID; api and worker are stopped"
    domain only the operator uses. To recover a lost instance instead, first
    comment out its lines in root's crontab, then delete its old Service in
    Coolify, use its slug and domain, set `SERVICE_HEX_64_ENCRYPTION` in the
-   new Service to the value in the recovery record and redeploy it. Below,
-   `NEW` is the new Service's uuid: `NEW=<uuid>`.
+   new Service to the value in the recovery record and redeploy it. If it
+   runs on another server now, point the domain at it. If the recovery
+   record notes CAA records for the domain, from a
+   [break-in recovery](#recover-from-a-break-in), they let only the old
+   server's proxy account order a certificate for it, and refuse the new
+   proxy's order. The new proxy registers its account, if it has none, when
+   it first tries. Then read the account's URL with
+   `jq -r '.[].Account.Registration.uri' /data/coolify/proxy/acme.json` on
+   the new server, and replace the old one in the first CAA record with it,
+   or ask whoever holds the domain's DNS to. Once
+   `dig +short CAA <domain> @1.1.1.1` returns the new record and the old
+   record's TTL has passed, restart the proxy in Coolify, and update the
+   recovery record. Below, `NEW` is the new Service's uuid: `NEW=<uuid>`.
 2. With the provider account, make a restore key that can list and read
    objects and their versions under `daily/<slug>/`, `weekly/<slug>/`,
    `pre-update/<slug>/` and `raw/<slug>/` of the instance whose copy you
@@ -625,7 +640,9 @@ echo "restored $COPY into $UUID; api and worker are stopped"
 7. Start them again with `docker start "api-$NEW" "worker-$NEW"` and wait
    until Coolify shows every container healthy. After recovering a lost
    instance, put its crontab lines back with the new uuid, on the server it
-   now runs on.
+   now runs on, and check that `curl -sS -o /dev/null https://<domain>/`
+   prints nothing. It fails while the proxy serves its default certificate,
+   as when CAA records refused its order (step 1).
 8. For a proof, compare the restored instance with the source. Set `SRC` to
    the source's uuid, and send no traces to it between the backup and this
    count:
@@ -755,7 +772,13 @@ time the provider stores with each file does.
      old proxy's account (RFC 8555, section 7.3.6), so that nothing can be
      ordered with it again: save this script as `deactivate-account.mjs`,
      run `node deactivate-account.mjs acme.json`, and check that it prints
-     the account's URL and `deactivated`.
+     `deactivated` after the account's URL, and that the URL starts with
+     `https://acme-v02.api.letsencrypt.org/acme/acct/`: the attacker could
+     have changed it in `acme.json`. The old proxy had one account for all
+     its instances, so do this once per old server; a refusal that says the
+     account is already deactivated is expected for its other instances. If
+     the request goes elsewhere or is refused for another reason, go on: the
+     CAA records below stop that account too.
 
      ```js
      // node deactivate-account.mjs <acme.json>: deactivates each ACME account in a Traefik acme.json.
@@ -833,15 +856,18 @@ time the provider stores with each file does.
 
      A CA must check the records before it issues, so no other account and
      no other CA can order a certificate for the domain, and nobody a
-     wildcard. Keep them. When the domain later moves to another server, or
-     the proxy's `acme.json` is lost, the new proxy's first order is refused
-     until its account's URL replaces the old one in the first record, as
-     above. A CA may still issue on a validation up to 8 hours old without
-     checking CAA again, and a resolver keeps the CAA answer it cached until
-     that answer's TTL ends: the TTL of the records you replaced or, if there
-     were none, the negative-caching time, the last field of the zone's SOA
-     record. Wait until 8 hours have passed since you cut the old server off
-     in step 1, and that TTL since you published the records.
+     wildcard. Keep them, and note them in the instance's
+     [recovery record](#where-the-copies-go), with who holds the domain's
+     DNS. When the domain later moves to another server, or the proxy's
+     `acme.json` is lost, the new proxy's first order is refused until its
+     account's URL replaces the old one in the first record, as above
+     ([Restore an instance](#restore-an-instance), step 1). A CA may still
+     issue on a validation up to 8 hours old without checking CAA again, and
+     a resolver keeps the CAA answer it cached until that answer's TTL ends:
+     the TTL of the records you replaced or, if there were none, the
+     negative-caching time, the last field of the zone's SOA record. Wait
+     until 8 hours have passed since you cut the old server off in step 1,
+     and that TTL since you published the records.
 
      Then revoke every other unexpired certificate, whenever it was issued,
      by proving control of the domain. This lists them, with the download
@@ -850,7 +876,7 @@ time the provider stores with each file does.
      revoked.
 
      ```sh
-     curl -s 'https://crt.sh/?q=<domain>&exclude=expired&deduplicate=Y&output=json' |
+     curl -fsS 'https://crt.sh/?q=<domain>&exclude=expired&deduplicate=Y&output=json' |
        jq -r '.[] | "\(.serial_number) https://crt.sh/?d=\(.id) \(.issuer_name)"'
      ```
 
@@ -866,7 +892,9 @@ time the provider stores with each file does.
      may go on trusting such a certificate until it expires. For a
      certificate from another CA, which `crt.sh` names as its issuer, use
      that CA's own revocation process: the CAA records may stop you proving
-     control of the domain there.
+     control of the domain there. `crt.sh` can list a certificate hours
+     after it was issued, so list them again just before you run
+     `owner-recovery.js` below, and revoke any new one as above.
    - The owner password, locked in step 4. Run
      `docker exec "api-$NEW" node apps/api/dist/src/scripts/owner-recovery.js`
      and send the customer the code and the `/recover` link it prints. The

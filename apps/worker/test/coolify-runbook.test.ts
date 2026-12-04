@@ -607,13 +607,19 @@ describe("Managed-instance runbook in docs/coolify.md", () => {
       "--reason keyCompromise",
       "Publish these three records for the domain",
       "Wait until 8 hours have passed since you cut the old server off in step 1",
-      "curl -s 'https://crt.sh/?q=<domain>&exclude=expired&deduplicate=Y&output=json'",
+      "curl -fsS 'https://crt.sh/?q=<domain>&exclude=expired&deduplicate=Y&output=json'",
       "--reason cessationOfOperation",
+      // crt.sh can list a certificate late, so it is searched again last.
+      "list them again just before you run `owner-recovery.js` below, and revoke any new one as above.",
       'docker exec "api-$NEW" node apps/api/dist/src/scripts/owner-recovery.js'
     ]);
     expect(order).toEqual(ascending(order));
     // Every unexpired certificate but the new proxy's, whenever it was issued.
     expect(replace).toContain("Then revoke every other unexpired certificate, whenever it was issued,");
+    // The account URL comes from a file the attacker could change, and one
+    // account serves every instance on the old server.
+    expect(replace).toContain("the URL starts with `https://acme-v02.api.letsencrypt.org/acme/acct/`: the attacker could have changed it in `acme.json`.");
+    expect(replace).toContain("so do this once per old server; a refusal that says the account is already deactivated is expected for its other instances.");
 
     // crt.sh is searched again once every validation from before the move
     // has expired, so a certificate ordered on one is found.
@@ -625,7 +631,40 @@ describe("Managed-instance runbook in docs/coolify.md", () => {
     expect(recheck).toContain("replace the owner password and machine credentials again");
 
     expect(prose(spec)).toContain("CAA records let only the new proxy's ACME account and the operator's order certificates");
-    expect(prose(spec)).toContain("is searched on crt.sh again once that window has passed");
+    expect(prose(spec)).toContain("is searched on crt.sh again once the validation-reuse window has passed");
+  });
+
+  it("has a later restore onto another server replace the proxy account in the CAA records a break-in recovery left", async () => {
+    const [docs, spec] = await Promise.all([read("docs/coolify.md"), read("spec/self-host-release-v1.md")]);
+    const recovery = section(docs, "Recover from a break-in", 3);
+    const restore = section(docs, "Restore an instance", 3);
+
+    // The recovery records the pin where a later restore reads it.
+    expect(step(recovery, 6)).toContain("Keep them, and note them in the instance's [recovery record](#where-the-copies-go), with who holds the domain's DNS.");
+    expect(prose(section(docs, "Where the copies go", 3))).toContain(
+      "also record that the domain has CAA records naming the proxy's ACME account, and who holds the domain's DNS: a restore onto another server has to change them ([Restore an instance](#restore-an-instance), step 1)."
+    );
+
+    // A lost instance on another server gets the new proxy's account into the
+    // first record, the one break-in step 6 names the proxy's account in.
+    const create = step(restore, 1);
+    const order = positions(create, [
+      "To recover a lost instance instead,",
+      "If it runs on another server now, point the domain at it.",
+      "If the recovery record notes CAA records for the domain, from a [break-in recovery](#recover-from-a-break-in),",
+      "jq -r '.[].Account.Registration.uri' /data/coolify/proxy/acme.json",
+      "and replace the old one in the first CAA record with it, or ask whoever holds the domain's DNS to.",
+      "returns the new record and the old record's TTL has passed, restart the proxy in Coolify, and update the recovery record."
+    ]);
+    expect(order).toEqual(ascending(order));
+    // A refused order leaves the proxy's default certificate, which the
+    // restore's last check finds.
+    expect(step(restore, 7)).toContain(
+      "check that `curl -sS -o /dev/null https://<domain>/` prints nothing. It fails while the proxy serves its default certificate, as when CAA records refused its order (step 1)."
+    );
+
+    expect(prose(spec)).toContain("the record also notes the domain's CAA records and who holds its DNS");
+    expect(prose(spec)).toContain("as when a later restore puts the instance on another server, its first order is refused");
   });
 
   it("deactivates the old proxy's ACME account with a request signed by its key", async () => {
