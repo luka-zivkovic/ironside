@@ -51,6 +51,19 @@ services, say which tests you did not run.
   [`spec/`](./spec) names its owner files on its `Status:` line and states the
   invariants. Change the spec in the same pull request as the code, and add
   tests for the new behaviour.
+- **Each test you claim must fail when its behaviour breaks.** For every
+  behaviour your change or its Testing section says is tested (code, docs or
+  config), check that deleting or breaking the line that implements it makes a
+  named test fail; the test must reach that branch, not stop at an earlier
+  guard, and cover the default setting and the refusal case, not only the
+  happy path. Otherwise add or tighten the test. Findings:
+  [IRO-9](<https://overshift.techpoweredgrowth.com/items/wi_9mkbyqecgj7tbybc9xs2?run=run_g0d7mreen65hvnf30m8n>),
+  [IRO-10](<https://overshift.techpoweredgrowth.com/items/wi_wqq2rtx5reqda2a6nqy9?run=run_srd5nzdyn2jhes80wqyc>),
+  [IRO-11](<https://overshift.techpoweredgrowth.com/items/wi_kdbbtnyxcvc5rwyep13x?run=run_89brp4nc21y7e7t0b5rb>),
+  [IRO-12](<https://overshift.techpoweredgrowth.com/items/wi_zykmrty7aek574mx17w8?run=run_zgg7vy8rk5gj5vds2mm7>),
+  [IRO-13](<https://overshift.techpoweredgrowth.com/items/wi_mr14cybmr34726a3dqnc?run=run_x0cya6zxgqx2hbmr1k0r>),
+  [IRO-13](<https://overshift.techpoweredgrowth.com/items/wi_mr14cybmr34726a3dqnc?run=run_3267nej93g65fkdje4er>),
+  [IRO-14](<https://overshift.techpoweredgrowth.com/items/wi_3j4y7k1hm7sgfrdct34r?run=run_24q56sbm47dzx3wmqv0g>).
 - **Migrations are append-only.** Never edit a released migration; add the
   next numbered file in `packages/db/migrations/` or
   `packages/clickhouse/migrations/`. Follow
