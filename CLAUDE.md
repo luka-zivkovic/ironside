@@ -93,5 +93,24 @@ services, say which tests you did not run.
   rules live in `packages/shared/src/address-guard.ts`, which the API uses to
   refuse such URLs when they are saved. A new exemption needs its reason in
   the spec.
+- **Check every operator step against the system it runs on.** When you
+  write or change a deployment, backup, upgrade, restore or recovery step
+  (`docs/production.md`, `docs/coolify.md`, `docs/release-drills.md`,
+  `docs/self-hosting.md`), check each command against the Compose files, the
+  code it touches and how the outside service behaves (S3 versioning and
+  lifecycle rules, ACME revocation and accounts, CAA records), on a fresh
+  instance and after a step that failed halfway. Ask what an attacker or a
+  failed step could do with it: which keys sit on which server and what else
+  they can read, which ports are published and what they bypass, which
+  container serves what it reads, and whether revocation, rotation, expiry and
+  rollback really take effect. Findings:
+  [IRO-8](<https://overshift.techpoweredgrowth.com/items/wi_rey4c0zpn8xwgpypxd34?run=run_gkr28wrnjdn1v4f78882>),
+  [IRO-14](<https://overshift.techpoweredgrowth.com/items/wi_3j4y7k1hm7sgfrdct34r?run=run_6szrcvja4e708s77e6zz>),
+  [IRO-14](<https://overshift.techpoweredgrowth.com/items/wi_3j4y7k1hm7sgfrdct34r?run=run_4cebq8th9wfsx2nxvxz3>),
+  [IRO-14](<https://overshift.techpoweredgrowth.com/items/wi_3j4y7k1hm7sgfrdct34r?run=run_waj48v0s1byfmdqc0gb1>),
+  [IRO-14](<https://overshift.techpoweredgrowth.com/items/wi_3j4y7k1hm7sgfrdct34r?run=run_vjm09ha2c1te5fw9ynhy>),
+  [IRO-14](<https://overshift.techpoweredgrowth.com/items/wi_3j4y7k1hm7sgfrdct34r?run=run_j93ynfx28txx0mvq6kjd>),
+  [IRO-14](<https://overshift.techpoweredgrowth.com/items/wi_3j4y7k1hm7sgfrdct34r?run=run_24q56sbm47dzx3wmqv0g>),
+  [IRO-19](<https://overshift.techpoweredgrowth.com/items/wi_zrzt2xpn4qjgtbhnmnaq?run=run_a669wgbjtgqafpnp2cpr>).
 - **Never commit** `.env` files, credentials, real trace payloads, build
   output, or customer data. Use synthetic fixtures.
