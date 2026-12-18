@@ -64,6 +64,16 @@ services, say which tests you did not run.
   [IRO-13](<https://overshift.techpoweredgrowth.com/items/wi_mr14cybmr34726a3dqnc?run=run_x0cya6zxgqx2hbmr1k0r>),
   [IRO-13](<https://overshift.techpoweredgrowth.com/items/wi_mr14cybmr34726a3dqnc?run=run_3267nej93g65fkdje4er>),
   [IRO-14](<https://overshift.techpoweredgrowth.com/items/wi_3j4y7k1hm7sgfrdct34r?run=run_24q56sbm47dzx3wmqv0g>).
+- **Leave no bad state when a step fails partway, is rerun, or runs twice at
+  once.** For each multi-step write, script or runbook step, ask what remains
+  in each case: a ref left pending, a key without its TTL, a check a rerun
+  skips, a destructive step after a failed one. Make it atomic or idempotent,
+  or stop before the destructive step. Findings:
+  [IRO-9](<https://overshift.techpoweredgrowth.com/items/wi_9mkbyqecgj7tbybc9xs2?run=run_g0d7mreen65hvnf30m8n>),
+  [IRO-10](<https://overshift.techpoweredgrowth.com/items/wi_wqq2rtx5reqda2a6nqy9?run=run_p1r3xb48ctdhwksknqym>),
+  [IRO-10](<https://overshift.techpoweredgrowth.com/items/wi_wqq2rtx5reqda2a6nqy9?run=run_srd5nzdyn2jhes80wqyc>),
+  [IRO-13](<https://overshift.techpoweredgrowth.com/items/wi_mr14cybmr34726a3dqnc?run=run_3267nej93g65fkdje4er>),
+  [IRO-14](<https://overshift.techpoweredgrowth.com/items/wi_3j4y7k1hm7sgfrdct34r?run=run_24q56sbm47dzx3wmqv0g>).
 - **Migrations are append-only.** Never edit a released migration; add the
   next numbered file in `packages/db/migrations/` or
   `packages/clickhouse/migrations/`. Follow
