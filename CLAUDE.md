@@ -42,8 +42,14 @@ pnpm test
 
 Run one file with `pnpm exec vitest run path/to/file.test.ts`. CI's
 `build-typecheck-test` job (`.github/workflows/ci.yml`) starts every service
-and runs the whole suite; it is the merge gate. If you cannot start the
-services, say which tests you did not run.
+and runs the whole suite; it is the merge gate. Check `docker compose
+version` once. If it fails, do not probe for, install, build or start
+Postgres, ClickHouse, Redis, MinIO or an S3 emulator such as moto by hand: run
+the tests that need no services, and say which tests you did not run and that
+CI runs them. Findings:
+[IRO-9](<https://overshift.techpoweredgrowth.com/items/wi_9mkbyqecgj7tbybc9xs2>),
+[IRO-11](<https://overshift.techpoweredgrowth.com/items/wi_kdbbtnyxcvc5rwyep13x>),
+[IRO-14](<https://overshift.techpoweredgrowth.com/items/wi_3j4y7k1hm7sgfrdct34r>).
 
 ## Rules
 
